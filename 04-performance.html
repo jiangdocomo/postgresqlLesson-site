@@ -195,5 +195,5 @@ select pg_size_pretty(pg_relation_size('lab_perf.orders_pending_feed_idx'))
 <div class="expected"><strong>预期观察：</strong>部分索引只覆盖 pending 数据，索引顺序同时支持租户等值过滤和倒序列表；<code>INCLUDE(amount)</code> 为覆盖查询提供机会，但 Heap Fetches 是否为 0 仍取决于可见性图。</div>
 <h4>思考题</h4><ul><li>如果 status 的取值经常变化，部分索引维护成本是什么？</li><li>为什么把 note 放进 INCLUDE 可能得不偿失？</li><li>哪些 SQL 形态无法证明谓词蕴含 <code>status='pending'</code>？</li></ul></article>
 </section>
-</main></div><footer class="footer"><div class="footer-inner"><a href="03-migration-ha.html">上一主题</a> · <a href="index.html">总览</a> · <a href="05-backup-recovery.html">下一主题</a></div></footer><script src="assets/site.js"></script></body></html>
+</main></div><footer class="footer"><div class="footer-inner"><a href="03-migration-ha.html">上一主题</a> · <a href="index.html">总览</a> · <a href="05-backup-recovery.html">下一主题</a></div></footer><script src="assets/site.js"></script><script src="assets/analytics.js"></script></body></html>
 

@@ -189,5 +189,5 @@ select * from lab_restore.order_demo order by order_id;</code></pre>
 <div class="expected"><strong>预期观察：</strong>恢复到命名点时应只有订单 1001 和 1002，且状态仍为 paid；订单 1003 不应存在。验收同时记录恢复 LSN、最后重放时间和业务聚合。</div>
 <h4>思考题</h4><ul><li>为什么恢复验证必须在隔离目录和隔离端口完成？</li><li>若数据库日志与应用日志相差 20 秒，时间目标是否可靠？</li><li>如何把恢复出的两行安全合并回仍在运行的生产库？</li></ul></article>
 </section>
-</main></div><footer class="footer"><div class="footer-inner"><a href="04-performance.html">上一主题</a> · <a href="index.html">总览</a> · <a href="06-pgvector-rag.html">下一主题</a></div></footer><script src="assets/site.js"></script></body></html>
+</main></div><footer class="footer"><div class="footer-inner"><a href="04-performance.html">上一主题</a> · <a href="index.html">总览</a> · <a href="06-pgvector-rag.html">下一主题</a></div></footer><script src="assets/site.js"></script><script src="assets/analytics.js"></script></body></html>
 

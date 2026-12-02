@@ -9,13 +9,18 @@ document.querySelectorAll('pre').forEach((pre) => {
   button.type = 'button';
   button.textContent = '复制';
   button.addEventListener('click', async () => {
+    let succeeded = false;
     try {
       await navigator.clipboard.writeText(pre.innerText);
+      succeeded = true;
       button.textContent = '已复制';
       setTimeout(() => { button.textContent = '复制'; }, 1200);
     } catch {
       button.textContent = '请选择文本';
     }
+    document.dispatchEvent(new CustomEvent('course:code-copy', {
+      detail: { block: pre, succeeded }
+    }));
   });
   wrapper.appendChild(button);
 });
