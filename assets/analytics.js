@@ -1,8 +1,8 @@
 (() => {
   'use strict';
 
-  // Set to the public GA4 Measurement ID when the course web stream is ready.
-  const measurementId = '';
+  // Public GA4 Measurement ID for the course web stream.
+  const measurementId = 'G-XQJW0F9ZB6';
   const productionOrigin = 'https://jiangdocomo.github.io';
   const coursePath = '/postgresqlLesson-site/';
   const preferenceKey = 'postgresqlLesson-site:analytics-choice';
