@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>存储、MVCC 与 Vacuum｜PostgreSQL 进阶训练营</title><link rel="stylesheet" href="assets/style.css"></head>
+<body>
+<header class="topbar"><div class="topbar-inner"><a class="brand" href="index.html">PostgreSQL <span>进阶训练营</span></a><nav class="nav"><a href="index.html">总览</a><a href="01-foundation.html">基础架构</a><a aria-current="page" href="02-storage-mvcc.html">存储与 MVCC</a><a href="03-migration-ha.html">迁移与高可用</a><a href="04-performance.html">性能调优</a><a href="05-backup-recovery.html">备份恢复</a><a href="06-pgvector-rag.html">pgvector 与 RAG</a><a href="07-teaching-labs.html">课堂实验</a></nav></div></header>
+<section class="hero"><div class="hero-inner"><div class="eyebrow">Module 02</div><h1>存储、MVCC 与 Vacuum</h1><p>通过行版本、HOT、长事务、Autovacuum、冻结、隔离级别和 TOAST 案例解释 PostgreSQL 的并发与维护成本。</p><div class="version">配套课件：第 27–42 页</div></div></section>
+<div class="layout"><aside class="toc"><strong>本页案例</strong><a href="#hot">HOT 与 fillfactor</a><a href="#longtx">长事务阻塞回收</a><a href="#autovac">大表阈值</a><a href="#freeze">冻结年龄</a><a href="#isolation">Write skew</a><a href="#toast">大 JSON 与 TOAST</a><a href="#student-labs">学生练习用例</a></aside><main>
+<section><h2>讲授目标</h2><p class="lead">学员应能用 xmin、xmax、快照和 dead tuples 解释“为什么旧数据还在、为什么查询看不到、为什么文件不变小”。</p></section>
+
+<section class="case" id="hot"><div class="case-title"><span class="case-no">案例 1</span><h2>只更新备注字段，索引为什么仍然增长</h2></div>
+<div class="scenario"><strong>场景：</strong>订单表有多个索引。业务频繁更新无索引的 <code>remark</code> 字段，团队以为不会影响索引，但索引仍然增长，HOT 比例很低。</div>
+<h3>讲解路径</h3><p>HOT 需要同时满足：没有修改任何索引引用的列；新版本可以放在同一堆页。即使更新非索引列，如果页面没有空间，也无法形成 HOT 链。</p>
+<pre><code>create table demo_order (
+  id bigint primary key,
+  status text not null,
+  remark text
+) with (fillfactor = 70);
+
+create index demo_order_status_idx on demo_order(status);
+
+select relname, n_tup_upd, n_tup_hot_upd,
+       round(100.0 * n_tup_hot_upd / nullif(n_tup_upd,0), 2) hot_pct
+from pg_stat_user_tables
+where relname = 'demo_order';</code></pre>
+<h3>预期观察</h3><p>降低 fillfactor 为页面预留更新空间后，HOT 比例可能提高，但表初始占用更大。不能只追求 HOT 百分比，还要测写吞吐、缓存利用和表大小。</p>
+<h3>课堂追问</h3><ul><li>为什么给 <code>remark</code> 新增表达式索引后 HOT 会受影响？</li><li>HOT 是否意味着不创建新堆元组？</li><li>fillfactor 越低越好吗？</li></ul>
+</section>
+
+<section class="case" id="longtx"><div class="case-title"><span class="case-no">案例 2</span><h2>Autovacuum 一直运行，死元组却降不下来</h2></div>
+<div class="scenario"><strong>场景：</strong>高更新表的 autovacuum 每小时都运行，但 <code>n_dead_tup</code> 长期很高。查询发现一个 BI 会话保持了 9 小时事务。</div>
+<pre><code>select pid, usename, application_name, state,
+       xact_start, backend_xmin,
+       now() - xact_start as xact_age,
+       left(query, 120) query
+from pg_stat_activity
+where xact_start is not null
+order by xact_start;
+
+select relid::regclass, n_live_tup, n_dead_tup,
+       last_autovacuum, autovacuum_count
+from pg_stat_user_tables
+order by n_dead_tup desc limit 20;</code></pre>
+<h3>解释</h3><p>旧快照仍可能需要看到旧版本，VACUUM 不能回收这些行。提高 autovacuum worker 或反复手工 VACUUM 只会消耗更多资源，不能突破快照安全边界。</p>
+<div class="teacher-note"><strong>演示：</strong>会话 A 开启 REPEATABLE READ 并查询；会话 B 大量更新并 VACUUM；让学员观察 A 关闭前后死元组清理差异。</div>
+<h3>处置讨论</h3><ul><li>终止会话前确认事务是否包含未提交写入。</li><li>为 BI 或交互账号设置合适的 <code>idle_in_transaction_session_timeout</code>。</li><li>应用连接池要在异常路径执行 rollback。</li></ul>
+</section>
+
+<section class="case" id="autovac"><div class="case-title"><span class="case-no">案例 3</span><h2>两亿行表为什么迟迟不触发 Autovacuum</h2></div>
+<div class="scenario"><strong>场景：</strong>表有 2 亿行，默认 vacuum scale factor 为 0.2。一天更新 500 万行，团队以为更新量很大，但没有触发阈值。</div>
+<h3>现场计算</h3><pre><code>触发阈值 ≈ autovacuum_vacuum_threshold
+         + autovacuum_vacuum_scale_factor × reltuples
+
+默认示例：50 + 0.2 × 200,000,000
+        ≈ 40,000,050 次变化</code></pre>
+<p>500 万次变化远低于约 4000 万阈值。大表常需要按表降低比例，或在新版本中结合更合适的阈值配置。</p>
+<pre><code>alter table app.big_order set (
+  autovacuum_vacuum_scale_factor = 0.01,
+  autovacuum_analyze_scale_factor = 0.005,
+  autovacuum_vacuum_threshold = 5000
+);</code></pre>
+<div class="warning"><strong>不要只复制参数：</strong>更频繁 vacuum 会增加 I/O。需要同时观察死元组生成速率、worker 排队、WAL、I/O 延迟和业务峰谷。</div>
+</section>
+
+<section class="case" id="freeze"><div class="case-title"><span class="case-no">案例 4</span><h2>数据库进入抗环绕维护，I/O 突然升高</h2></div>
+<div class="scenario"><strong>场景：</strong>多个历史分区长期不更新，也没有定期 vacuum。数据库年龄接近保护阈值后，大量 aggressive vacuum 集中发生。</div>
+<pre><code>select datname, age(datfrozenxid) xid_age
+from pg_database
+order by xid_age desc;
+
+select c.oid::regclass relation,
+       age(c.relfrozenxid) xid_age,
+       pg_size_pretty(pg_total_relation_size(c.oid)) total_size
+from pg_class c
+where c.relkind in ('r','m')
+order by xid_age desc
+limit 30;</code></pre>
+<h3>runbook</h3><ol class="example-steps"><li>确认数据库和表年龄，找出体积大且年龄高的对象。</li><li>排查长事务、prepared transaction、逻辑槽或备库反馈保留边界。</li><li>为维护争取 I/O 和时间窗口，按优先级分表 vacuum。</li><li>建立年龄趋势告警和主动冻结周期，避免集中维护。</li></ol>
+<p class="answer"><strong>讲师表述：</strong>“冻结炸弹”是俗称。准确原因是 32 位事务标识比较需要冻结来消除旧事务状态依赖。</p>
+</section>
+
+<section class="case" id="isolation"><div class="case-title"><span class="case-no">案例 5</span><h2>两个医生都下线：Repeatable Read 下的 write skew</h2></div>
+<div class="scenario"><strong>规则：</strong>值班表必须至少有一位医生在线。Alice 和 Bob 同时看到两人在线，然后各自把自己设为离线。</div>
+<pre><code>-- 会话 A 与 B 都从同一快照看到 count = 2
+begin isolation level repeatable read;
+select count(*) from on_call where available;
+
+-- A
+update on_call set available = false where doctor = 'alice';
+
+-- B
+update on_call set available = false where doctor = 'bob';
+
+commit;</code></pre>
+<p>两个事务更新不同行，没有直接写写冲突，Repeatable Read 可能允许它们都提交，最终违反跨行约束。Serializable 会检测危险依赖并让其中一个事务以 SQLSTATE 40001 失败。</p>
+<h3>课堂追问</h3><ul><li>改成 Serializable 后，应用为什么必须重试整个事务？</li><li>能否通过锁定一个“班次”父行来串行化规则检查？</li><li>数据库 CHECK 约束为什么难以表达“至少一行满足条件”？</li></ul>
+</section>
+
+<section class="case" id="toast"><div class="case-title"><span class="case-no">案例 6</span><h2>频繁更新小状态字段，大 JSON 列也带来高 WAL</h2></div>
+<div class="scenario"><strong>场景：</strong>一张表同时保存状态和 500 KB JSON 文档。团队只更新状态字段，但读取、更新和 vacuum 成本仍然难以解释。</div>
+<pre><code>select attname, attstorage, attcompression
+from pg_attribute
+where attrelid = 'app.document'::regclass and attnum > 0;
+
+select pg_column_size(payload) inline_or_pointer_size,
+       octet_length(payload::text) logical_bytes
+from app.document
+where id = 1001;
+
+select reltoastrelid::regclass
+from pg_class
+where oid = 'app.document'::regclass;</code></pre>
+<h3>讲解重点</h3><ul><li>TOAST 可能压缩并外置大值，主表行保存指针。</li><li>不修改大字段时 PostgreSQL 可以复用原 TOAST 值，但行版本和索引维护仍存在。</li><li>频繁更新大字段会创建新的 TOAST 版本、WAL 和 vacuum 工作。</li><li>若大文档生命周期、权限或访问模式不同，拆分到独立表可能更清晰。</li></ul>
+<div class="warning"><strong>避免绝对结论：</strong>拆表是否更快取决于访问模式、缓存、压缩、索引和事务；课堂上把它作为建模取舍，不作为固定规则。</div>
+</section>
+<section class="student-labs" id="student-labs"><h2>学生练习用例</h2><p class="lead">通过可重复的小表实验，把 HOT、死元组和隔离级别从概念变成可观察证据。</p>
+
+<article class="student-case" id="student-mvcc-hot"><span class="student-badge">学生用例 01</span><h3>比较普通更新与 HOT 更新</h3><div class="student-meta"><span>建议 40 分钟</span><span>单会话</span><span>需要统计信息刷新</span></div>
+<div class="scenario"><strong>任务场景：</strong>同样更新 10,000 行，为什么修改备注字段可能形成 HOT，而修改索引列不能？</div>
+<pre><code>create schema if not exists lab_mvcc;
+drop table if exists lab_mvcc.hot_demo;
+
+create table lab_mvcc.hot_demo(
+  id bigint primary key,
+  status text not null,
+  remark text not null default ''
+) with (fillfactor = 70);
+
+create index hot_demo_status_idx
+  on lab_mvcc.hot_demo(status);
+
+insert into lab_mvcc.hot_demo(id, status, remark)
+select g, case when g % 2 = 0 then 'new' else 'paid' end, 'seed'
+from generate_series(1, 10000) g;
+
+select pg_stat_reset_single_table_counters('lab_mvcc.hot_demo'::regclass);
+
+-- 非索引列更新：页面有空间时可形成 HOT
+update lab_mvcc.hot_demo
+set remark = remark || '-a';
+
+select pg_stat_force_next_flush();
+select n_tup_upd, n_tup_hot_upd,
+       round(100.0 * n_tup_hot_upd / nullif(n_tup_upd, 0), 2) hot_pct,
+       n_dead_tup
+from pg_stat_user_tables
+where relid = 'lab_mvcc.hot_demo'::regclass;
+
+-- 索引列更新：不能使用 HOT
+select pg_stat_reset_single_table_counters('lab_mvcc.hot_demo'::regclass);
+update lab_mvcc.hot_demo
+set status = case status when 'new' then 'paid' else 'new' end;
+
+select pg_stat_force_next_flush();
+select n_tup_upd, n_tup_hot_upd, n_dead_tup
+from pg_stat_user_tables
+where relid = 'lab_mvcc.hot_demo'::regclass;</code></pre>
+<div class="expected"><strong>预期观察：</strong>修改 <code>remark</code> 时 HOT 比例通常明显高于修改 <code>status</code>。具体比例会受页面空间、版本和执行环境影响，不要求固定数值。</div>
+<h4>加分任务</h4><p>分别用 fillfactor 100 和 70 重建表，记录表大小、HOT 比例和更新耗时，解释空间换更新效率的代价。</p></article>
+
+<article class="student-case" id="student-mvcc-write-skew"><span class="student-badge">学生用例 02</span><h3>用双会话复现 Write Skew</h3><div class="student-meta"><span>建议 35 分钟</span><span>双会话</span><span>Repeatable Read / Serializable</span></div>
+<div class="scenario"><strong>业务规则：</strong>每个班次至少一位医生在线。两个事务更新不同的行，却可能共同破坏跨行规则。</div>
+<pre><code>-- 准备阶段，只执行一次
+create schema if not exists lab_mvcc;
+drop table if exists lab_mvcc.on_call;
+create table lab_mvcc.on_call(
+  shift_date date not null,
+  doctor text not null,
+  available boolean not null,
+  primary key (shift_date, doctor)
+);
+insert into lab_mvcc.on_call values
+  (date '2026-11-17', 'alice', true),
+  (date '2026-11-17', 'bob', true);
+
+-- 会话 A
+begin isolation level repeatable read;
+select count(*) from lab_mvcc.on_call
+where shift_date = date '2026-11-17' and available;
+update lab_mvcc.on_call set available = false
+where shift_date = date '2026-11-17' and doctor = 'alice';
+-- 等待会话 B 完成 update 后再 commit
+
+-- 会话 B
+begin isolation level repeatable read;
+select count(*) from lab_mvcc.on_call
+where shift_date = date '2026-11-17' and available;
+update lab_mvcc.on_call set available = false
+where shift_date = date '2026-11-17' and doctor = 'bob';
+commit;
+
+-- 回到会话 A
+commit;
+
+select * from lab_mvcc.on_call
+where shift_date = date '2026-11-17'
+order by doctor;</code></pre>
+<div class="expected"><strong>预期观察：</strong>Repeatable Read 下两个事务可能都提交，结果无人在线。重置数据并改用 Serializable 后，其中一个事务应以 SQLSTATE <code>40001</code> 失败。</div>
+<h4>提交物</h4><p>写出应用层完整事务重试伪代码，并提出一种不依赖 Serializable 的数据库设计，例如锁定代表班次的父行。</p></article>
+</section>
+</main></div>
+<footer class="footer"><div class="footer-inner"><a href="01-foundation.html">上一主题</a> · <a href="index.html">总览</a> · <a href="03-migration-ha.html">下一主题</a></div></footer><script src="assets/site.js"></script>
+</body></html>
+

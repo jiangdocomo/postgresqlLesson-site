@@ -1,0 +1,193 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>备份与恢复｜PostgreSQL 进阶训练营</title><link rel="stylesheet" href="assets/style.css"></head><body>
+<header class="topbar"><div class="topbar-inner"><a class="brand" href="index.html">PostgreSQL <span>进阶训练营</span></a><nav class="nav"><a href="index.html">总览</a><a href="01-foundation.html">基础架构</a><a href="02-storage-mvcc.html">存储与 MVCC</a><a href="03-migration-ha.html">迁移与高可用</a><a href="04-performance.html">性能调优</a><a aria-current="page" href="05-backup-recovery.html">备份恢复</a><a href="06-pgvector-rag.html">pgvector 与 RAG</a><a href="07-teaching-labs.html">课堂实验</a></nav></div></header>
+<section class="hero"><div class="hero-inner"><div class="eyebrow">Module 05</div><h1>备份与恢复</h1><p>从误删、介质损坏、WAL 缺口和恢复时间线出发，让学员理解“备份成功”与“在目标时间内恢复正确数据”的距离。</p><div class="version">配套课件：第 65–73 页</div></div></section>
+<div class="layout"><aside class="toc"><strong>本页案例</strong><a href="#selective">选择性逻辑恢复</a><a href="#physical">基础备份与归档</a><a href="#pitr">误删表 PITR</a><a href="#gap">WAL 缺口</a><a href="#timeline">多次恢复时间线</a><a href="#drill">恢复演练验收</a><a href="#student-labs">学生练习用例</a></aside><main>
+<section><h2>讲授目标</h2><p class="lead">每个备份方案都要回答：能恢复什么、恢复到哪里、需要多久、依赖哪些文件、由谁验证。</p></section>
+
+<section class="case" id="selective"><div class="case-title"><span class="case-no">案例 1</span><h2>只恢复一张被误删的配置表</h2></div>
+<div class="scenario"><strong>场景：</strong>每晚有 custom 格式 pg_dump。上午 10:20 配置表被误删，业务允许使用昨晚数据并人工补录当天变化。</div>
+<pre><code>pg_restore -l /backup/appdb.dump | grep app_config
+
+createdb restore_sandbox
+pg_restore -d restore_sandbox \
+  --schema=app --table=app_config \
+  /backup/appdb.dump
+
+\copy app.app_config to '/tmp/app_config.csv' with (format csv, header true)</code></pre>
+<h3>为什么先恢复到隔离库</h3><ul><li>避免 <code>--clean</code> 或对象依赖覆盖生产对象。</li><li>允许比较当前 Schema、约束和数据。</li><li>可以选择只合并缺失行，而不是整表覆盖。</li></ul>
+<h3>课堂追问</h3><ul><li>逻辑备份是否包含角色和表空间？</li><li>外键、触发器和序列值如何验证？</li><li>昨晚到误删之间的数据如何从审计或业务日志补回？</li></ul>
+</section>
+
+<section class="case" id="physical"><div class="case-title"><span class="case-no">案例 2</span><h2>基础备份完成，但归档连续性从未验证</h2></div>
+<div class="scenario"><strong>场景：</strong>团队每天运行 pg_basebackup，并以退出码 0 作为成功标准。真正恢复时发现基础备份之后缺少一段 WAL。</div>
+<pre><code>pg_basebackup -h primary -U backup \
+  -D /backup/base/20261117 \
+  -F plain -P -X stream \
+  --manifest-checksums=SHA256
+
+pg_verifybackup /backup/base/20261117
+
+select archived_count, failed_count,
+       last_archived_wal, last_archived_time,
+       last_failed_wal, last_failed_time
+from pg_stat_archiver;</code></pre>
+<p><code>pg_verifybackup</code> 验证 manifest 与文件，但不能证明对象存储中的 WAL 从备份起点连续，也不能证明恢复后的应用可用。</p>
+<div class="success"><strong>完整验收：</strong>备份清单验证、WAL 连续性、隔离启动、扩展加载、关键数据校验、应用冒烟和总耗时。</div>
+</section>
+
+<section class="case" id="pitr"><div class="case-title"><span class="case-no">案例 3</span><h2>14:03 误删订单表，恢复到哪一秒</h2></div>
+<div class="scenario"><strong>场景：</strong>审计日志显示 DROP TABLE 在 14:03:12+09 执行。管理员计划直接把生产覆盖到 14:03:11。</div>
+<h3>推荐路径</h3><ol class="example-steps"><li>保护当前生产和备份证据，不覆盖原数据目录。</li><li>在隔离主机恢复基础备份并配置 restore_command。</li><li>恢复到目标时间或误操作前创建的命名恢复点。</li><li>暂停恢复，确认表存在且业务关键数据正确。</li><li>从恢复实例导出目标表，经过业务确认后合并回生产。</li></ol>
+<pre><code># postgresql.conf（恢复副本）
+restore_command = 'cp /archive/%f %p'
+recovery_target_time = '2026-11-17 14:03:11+09'
+recovery_target_action = 'pause'
+
+# 数据目录中创建 recovery.signal
+touch "$PGDATA/recovery.signal"</code></pre>
+<div class="warning"><strong>时间不确定性：</strong>应用日志、数据库日志和审计系统时钟可能不同。优先使用明确记录的 LSN、XID 或命名恢复点；否则在隔离环境多次试探。</div>
+</section>
+
+<section class="case" id="gap"><div class="case-title"><span class="case-no">案例 4</span><h2>恢复在一个缺失 WAL 段前停止</h2></div>
+<div class="scenario"><strong>场景：</strong>恢复日志反复请求 <code>0000000100000123000000AF</code>，归档中只有前一段和后一段。</div>
+<h3>讲解结论</h3><p>PITR 需要从基础备份起点到恢复目标的连续 WAL。不能用后一段跳过中间缺口，也不能创建空文件欺骗恢复。</p>
+<pre><code># 核对归档、备用归档副本和备份工具目录
+ls -l /archive/0000000100000123000000AF*
+
+# 查看基础备份起点和时间线信息
+cat "$RESTORE_DIR/backup_label"
+ls -l /archive/*.history</code></pre>
+<h3>业务沟通</h3><ul><li>说明最晚连续可恢复点，而不是只报告“恢复失败”。</li><li>计算实际 RPO 偏差和受影响事务区间。</li><li>修复归档后立即创建新的基础备份，重建可信保护链。</li></ul>
+</section>
+
+<section class="case" id="timeline"><div class="case-title"><span class="case-no">案例 5</span><h2>第一次 PITR 选错时间，能否回到原来的星期三上午</h2></div>
+<div class="scenario"><strong>场景：</strong>团队周二恢复到 13:00 并开始写入，随后发现应恢复到原时间线的星期三 09:00。</div>
+<p>恢复后写入会产生新时间线。只要原时间线 WAL 和 history 文件仍保留，就可以从合适的基础备份重新选择目标时间线，而不是沿错误分支继续。</p>
+<pre><code># 时间线 ID 位于 WAL 文件名前 8 位
+00000001 00000123 000000AF
+
+# 恢复参数示意
+recovery_target_timeline = 'latest'
+# 或指定明确时间线，取决于要进入哪条历史</code></pre>
+<div class="teacher-note"><strong>课堂画图：</strong>画一条原时间线，在第一次恢复点分叉，再让学员指出第二次恢复应使用哪个基础备份和哪段 WAL。</div>
+</section>
+
+<section class="case" id="drill"><div class="case-title"><span class="case-no">案例 6</span><h2>一次恢复演练怎样算通过</h2></div>
+<table><tr><th>阶段</th><th>验收证据</th><th>常见遗漏</th></tr><tr><td>获取备份</td><td>对象版本、校验、下载时间</td><td>密钥和权限只在生产账号可用</td></tr><tr><td>恢复</td><td>WAL 终点、时间线、日志停止原因</td><td>只看到实例启动就宣布成功</td></tr><tr><td>数据</td><td>行数、关键聚合、约束、序列</td><td>不验证业务关键字段</td></tr><tr><td>应用</td><td>只读与写入冒烟、扩展、连接池</td><td>数据库可连但应用失败</td></tr><tr><td>时间</td><td>端到端 RTO 分解</td><td>不计下载、审批、DNS 和验收</td></tr></table>
+<h3>演练记录模板</h3><pre><code>故障假设：区域主存储不可用
+目标 RPO：5 分钟
+目标 RTO：30 分钟
+实际最晚恢复点：____________
+实际恢复总耗时：____________
+最大等待步骤：______________
+未通过项与负责人：__________</code></pre>
+</section>
+<section class="student-labs" id="student-labs"><h2>学生练习用例</h2><p class="lead">恢复练习以“验证正确数据”为终点，不以实例启动或命令退出码为终点。</p>
+
+<article class="student-case" id="student-backup-selective"><span class="student-badge">学生用例 01</span><h3>比较恢复表与当前表，生成安全合并清单</h3><div class="student-meta"><span>建议 40 分钟</span><span>恢复隔离库</span><span>选择性逻辑恢复</span></div>
+<div class="scenario"><strong>任务场景：</strong>昨晚备份中的配置表已经恢复到隔离 Schema。生产表今天新增了两项配置，也误删了一项。学员要找出差异，禁止直接整表覆盖。</div>
+<pre><code>create schema if not exists lab_restore;
+drop table if exists lab_restore.current_config;
+drop table if exists lab_restore.backup_config;
+
+create table lab_restore.current_config(
+  config_key text primary key,
+  config_value text not null,
+  updated_at timestamptz not null
+);
+create table lab_restore.backup_config
+  (like lab_restore.current_config including all);
+
+insert into lab_restore.backup_config values
+  ('payment.timeout', '30',  '2026-11-16 23:00+09'),
+  ('feature.checkout', 'on', '2026-11-16 23:00+09'),
+  ('tax.rate', '0.10',        '2026-11-16 23:00+09');
+
+insert into lab_restore.current_config values
+  ('payment.timeout', '45',  '2026-11-17 09:10+09'),
+  ('feature.checkout', 'on', '2026-11-16 23:00+09'),
+  ('feature.search', 'on',   '2026-11-17 08:30+09');
+
+-- 备份有、当前没有：候选恢复行
+select b.*
+from lab_restore.backup_config b
+left join lab_restore.current_config c using (config_key)
+where c.config_key is null;
+
+-- 同键但值不同：必须人工判断，不能覆盖
+select b.config_key,
+       b.config_value backup_value,
+       c.config_value current_value,
+       b.updated_at backup_time,
+       c.updated_at current_time
+from lab_restore.backup_config b
+join lab_restore.current_config c using (config_key)
+where b.config_value is distinct from c.config_value;
+
+-- 只合并确认缺失的键，不覆盖当日修改
+insert into lab_restore.current_config
+select b.*
+from lab_restore.backup_config b
+where not exists (
+  select 1 from lab_restore.current_config c
+  where c.config_key = b.config_key
+);
+
+select * from lab_restore.current_config order by config_key;</code></pre>
+<div class="expected"><strong>预期观察：</strong><code>tax.rate</code> 是候选恢复行；<code>payment.timeout</code> 是冲突行，必须保留或业务确认当天修改；<code>feature.search</code> 只存在于当前表，不能被昨晚备份删除。</div>
+<h4>提交物</h4><p>提交三类清单：仅备份存在、仅当前存在、同键值不同，并为每类定义合并策略和审批人。</p></article>
+
+<article class="student-case" id="student-backup-pitr"><span class="student-badge">学生用例 02</span><h3>为 PITR 收集恢复点与验收证据</h3><div class="student-meta"><span>建议 45 分钟</span><span>主库 + 恢复副本</span><span>PITR 证据链</span></div>
+<div class="scenario"><strong>任务场景：</strong>在一次危险变更前创建恢复点，并设计恢复副本上的验收 SQL，证明恢复停在正确位置。</div>
+<pre><code>create schema if not exists lab_restore;
+drop table if exists lab_restore.order_demo;
+create table lab_restore.order_demo(
+  order_id bigint primary key,
+  status text not null,
+  amount numeric(12,2) not null,
+  updated_at timestamptz not null default clock_timestamp()
+);
+
+insert into lab_restore.order_demo values
+  (1001, 'paid', 88.00, clock_timestamp()),
+  (1002, 'paid', 99.00, clock_timestamp());
+
+-- 变更前记录数据库时间、事务 ID、LSN 和命名恢复点
+select clock_timestamp() database_time,
+       txid_current() transaction_id,
+       pg_current_wal_lsn() before_lsn;
+select pg_create_restore_point('lab_before_order_change');
+
+-- 故障注入只允许在实验库执行
+begin;
+update lab_restore.order_demo
+set status = 'cancelled', updated_at = clock_timestamp();
+insert into lab_restore.order_demo values
+  (1003, 'paid', 120.00, clock_timestamp());
+commit;
+
+select clock_timestamp() after_time,
+       pg_current_wal_lsn() after_lsn,
+       count(*) row_count,
+       count(*) filter (where status = 'paid') paid_count,
+       sum(amount) total_amount
+from lab_restore.order_demo;
+
+-- 在恢复副本暂停后执行
+select pg_is_in_recovery(),
+       pg_last_wal_replay_lsn(),
+       pg_last_xact_replay_timestamp();
+
+select count(*) row_count,
+       count(*) filter (where status = 'paid') paid_count,
+       sum(amount) total_amount,
+       min(order_id) min_id,
+       max(order_id) max_id
+from lab_restore.order_demo;
+
+select * from lab_restore.order_demo order by order_id;</code></pre>
+<div class="expected"><strong>预期观察：</strong>恢复到命名点时应只有订单 1001 和 1002，且状态仍为 paid；订单 1003 不应存在。验收同时记录恢复 LSN、最后重放时间和业务聚合。</div>
+<h4>思考题</h4><ul><li>为什么恢复验证必须在隔离目录和隔离端口完成？</li><li>若数据库日志与应用日志相差 20 秒，时间目标是否可靠？</li><li>如何把恢复出的两行安全合并回仍在运行的生产库？</li></ul></article>
+</section>
+</main></div><footer class="footer"><div class="footer-inner"><a href="04-performance.html">上一主题</a> · <a href="index.html">总览</a> · <a href="06-pgvector-rag.html">下一主题</a></div></footer><script src="assets/site.js"></script></body></html>
+

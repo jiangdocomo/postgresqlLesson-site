@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PostgreSQL 进阶训练营｜讲师手册</title>
+  <meta name="description" content="PostgreSQL 进阶训练营多页面讲师手册，包含生产案例、学生练习、具体 SQL、课堂追问和故障演练。">
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html">PostgreSQL <span>进阶训练营</span></a>
+      <nav class="nav" aria-label="主题导航">
+        <a aria-current="page" href="index.html">总览</a>
+        <a href="01-foundation.html">基础架构</a>
+        <a href="02-storage-mvcc.html">存储与 MVCC</a>
+        <a href="03-migration-ha.html">迁移与高可用</a>
+        <a href="04-performance.html">性能调优</a>
+        <a href="05-backup-recovery.html">备份恢复</a>
+        <a href="06-pgvector-rag.html">pgvector 与 RAG</a>
+        <a href="07-teaching-labs.html">课堂实验</a>
+      </nav>
+    </div>
+  </header>
+
+  <section class="hero">
+    <div class="hero-inner">
+      <div class="eyebrow">Instructor handbook</div>
+      <h1>PostgreSQL 进阶训练营讲师手册</h1>
+      <p>按主题拆分的授课资料。每篇都包含生产案例、讲解路径、可复制 SQL、预期观察、课堂追问与学生练习用例，可直接配合 94 页课件使用。</p>
+      <div class="version">版本基线：PostgreSQL 18｜资料日期：2026-11-17｜示例用于教学，不承诺直接运行</div>
+    </div>
+  </section>
+
+  <div class="layout">
+    <aside class="toc">
+      <strong>本页目录</strong>
+      <a href="#how">使用方法</a>
+      <a href="#schedule">五天课程</a>
+      <a href="#modules">主题文件</a>
+      <a href="#routine">案例讲法</a>
+      <a href="#safety">演示安全</a>
+    </aside>
+
+    <main>
+      <section id="how">
+        <h2>如何使用这套手册</h2>
+        <p class="lead">投影看课件，讲解看 HTML，实操使用独立实验脚本。</p>
+        <p>HTML 页面不是命令清单，而是讲师的讲课路径。示例保留了足够多的生产上下文，用来解释为什么要查某个视图、一个指标意味着什么，以及错误处置为什么危险。</p>
+        <div class="warning"><strong>使用限制：</strong>示例命令没有针对你的操作系统、目录、扩展版本和生产拓扑做适配。课堂演示前应在专用环境预演；本次交付按要求不验证命令能否直接运行。</div>
+      </section>
+
+      <section id="schedule">
+        <h2>建议五天课程</h2>
+        <table>
+          <thead><tr><th>天</th><th>课件页</th><th>讲授重点</th><th>核心案例</th></tr></thead>
+          <tbody>
+            <tr><td>第 1 天</td><td>1–25</td><td>实例、集簇、权限、安全、WAL</td><td>默认权限失效、HBA 首条匹配、归档失败</td></tr>
+            <tr><td>第 2 天</td><td>26–42</td><td>页、MVCC、VACUUM、冻结、事务</td><td>HOT 更新、长事务阻塞回收、write skew</td></tr>
+            <tr><td>第 3 天</td><td>43–50</td><td>迁移、流复制、故障切换</td><td>复制槽撑满磁盘、时间线分叉、防脑裂</td></tr>
+            <tr><td>第 4 天</td><td>51–64</td><td>执行计划、索引、统计、SQL、参数</td><td>基数误估、Nested Loop 放大、work_mem 失控</td></tr>
+            <tr><td>第 5 天</td><td>65–94</td><td>备份恢复、PITR、向量检索、RAG</td><td>误删恢复、WAL 缺口、过滤后召回不足</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section id="modules">
+        <h2>主题文件</h2>
+        <div class="module-grid">
+          <article class="module"><div class="number">01</div><h3><a href="01-foundation.html">基础架构与安全</a></h3><p>安装、多实例、角色、Schema、HBA、控制文件和 WAL。</p></article>
+          <article class="module"><div class="number">02</div><h3><a href="02-storage-mvcc.html">存储、MVCC 与 Vacuum</a></h3><p>页、元组、HOT、可见性、长事务、冻结、TOAST。</p></article>
+          <article class="module"><div class="number">03</div><h3><a href="03-migration-ha.html">迁移、复制与高可用</a></h3><p>同构/异构迁移、复制延迟、槽、切换和防脑裂。</p></article>
+          <article class="module"><div class="number">04</div><h3><a href="04-performance.html">性能调优</a></h3><p>统计信息、执行计划、连接算法、索引、参数和连接池。</p></article>
+          <article class="module"><div class="number">05</div><h3><a href="05-backup-recovery.html">备份与恢复</a></h3><p>逻辑备份、基础备份、WAL、PITR、时间线和演练。</p></article>
+          <article class="module"><div class="number">06</div><h3><a href="06-pgvector-rag.html">pgvector 与 RAG</a></h3><p>向量模型、HNSW、过滤、混合检索、权限和评估。</p></article>
+          <article class="module"><div class="number">07</div><h3><a href="07-teaching-labs.html">课堂实验与考核</a></h3><p>演示脚本、故障注入、问题库、答题方向和评分标准。</p></article>
+        </div>
+      </section>
+
+      <section id="routine">
+        <h2>一个案例的标准讲法</h2>
+        <ol class="example-steps">
+          <li><strong>先给症状。</strong>只提供业务看到的现象，不马上给数据库答案。</li>
+          <li><strong>让学员列证据。</strong>要求区分事实、猜测和缺失信息。</li>
+          <li><strong>画出因果链。</strong>从 SQL 或事务一路追到内存、WAL、数据页、备库或外部服务。</li>
+          <li><strong>展示观测命令。</strong>解释每个字段回答哪个问题，不机械朗读查询结果。</li>
+          <li><strong>讨论危险捷径。</strong>例如删除 WAL、关闭 autovacuum、盲目升高 work_mem。</li>
+          <li><strong>形成 runbook。</strong>按确认症状、止损、修复、验证、复盘排列。</li>
+        </ol>
+      </section>
+
+      <section id="safety">
+        <h2>演示安全边界</h2>
+        <div class="danger"><strong>禁止：</strong>把删除、提升、覆盖、重置 WAL、VACUUM FULL、REINDEX 或故障切换命令直接复制到生产环境。</div>
+        <ul>
+          <li>演示前确认主机、端口、数据库、角色和数据目录。</li>
+          <li>破坏性案例使用独立集簇，并提前保留可恢复快照。</li>
+          <li>命令中出现目录、槽名、恢复目标或 VIP 时，先让学员指出错误目标会造成什么影响。</li>
+          <li>课件中的密码全部视为占位符，不进入真实配置和命令历史。</li>
+        </ul>
+      </section>
+    </main>
+  </div>
+
+  <footer class="footer"><div class="footer-inner">PostgreSQL 进阶训练营讲师资料 · <span data-year></span></div></footer>
+  <script src="assets/site.js"></script>
+</body>
+</html>
+

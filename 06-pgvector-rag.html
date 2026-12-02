@@ -1,0 +1,230 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>pgvector 与 RAG｜PostgreSQL 进阶训练营</title><link rel="stylesheet" href="assets/style.css"></head><body>
+<header class="topbar"><div class="topbar-inner"><a class="brand" href="index.html">PostgreSQL <span>进阶训练营</span></a><nav class="nav"><a href="index.html">总览</a><a href="01-foundation.html">基础架构</a><a href="02-storage-mvcc.html">存储与 MVCC</a><a href="03-migration-ha.html">迁移与高可用</a><a href="04-performance.html">性能调优</a><a href="05-backup-recovery.html">备份恢复</a><a aria-current="page" href="06-pgvector-rag.html">pgvector 与 RAG</a><a href="07-teaching-labs.html">课堂实验</a></nav></div></header>
+<section class="hero"><div class="hero-inner"><div class="eyebrow">Module 06</div><h1>pgvector 与 RAG</h1><p>通过模型版本、近似索引、过滤后召回、混合检索、多租户权限与提示注入案例，建立可评估的 RAG 检索层。</p><div class="version">配套课件：第 74–82 页</div></div></section>
+<div class="layout"><aside class="toc"><strong>本页案例</strong><a href="#model">嵌入模型升级</a><a href="#exact">精确与近似基线</a><a href="#filter">过滤后结果不足</a><a href="#hybrid">混合检索</a><a href="#tenant">跨租户泄露</a><a href="#injection">提示注入</a><a href="#student-labs">学生练习用例</a></aside><main>
+<section><h2>讲授目标</h2><p class="lead">让学员把“向量检索快”拆成召回、过滤、延迟、权限、引用和成本六个可测问题。</p></section>
+
+<section class="case" id="model"><div class="case-title"><span class="case-no">案例 1</span><h2>更换嵌入模型后，相似度结果突然失真</h2></div>
+<div class="scenario"><strong>场景：</strong>新模型维度相同，团队直接用新模型生成查询向量，与旧文档向量混合检索。</div>
+<p>维度相同不代表向量空间相同。来自不同模型或不同版本的向量通常不可直接比较。</p>
+<pre><code>create table kb_embedding (
+  tenant_id bigint not null,
+  chunk_id bigint not null,
+  model_id text not null,
+  model_version text not null,
+  embedding vector(1536) not null,
+  created_at timestamptz not null default now(),
+  primary key (tenant_id, chunk_id, model_id, model_version)
+);
+
+-- 查询必须限定同一模型空间
+where model_id = $model and model_version = $version</code></pre>
+<h3>升级策略</h3><ul><li>新列或新表并行生成向量。</li><li>用同一评测集比较 recall@k 与业务答案。</li><li>流量灰度后切换默认版本。</li><li>保留回退窗口，再清理旧索引。</li></ul>
+</section>
+
+<section class="case" id="exact"><div class="case-title"><span class="case-no">案例 2</span><h2>HNSW 很快，但团队不知道损失了多少召回</h2></div>
+<div class="scenario"><strong>场景：</strong>直接创建 HNSW 后只测延迟，没有精确检索结果作为 ground truth。</div>
+<pre><code>-- 精确基线：没有可用近似索引或明确禁用候选索引的测试环境
+select chunk_id
+from kb_chunk
+where tenant_id = $2
+order by embedding &lt;=&gt; $1
+limit 20;
+
+-- HNSW 候选
+begin;
+set local hnsw.ef_search = 100;
+select chunk_id
+from kb_chunk
+where tenant_id = $2
+order by embedding &lt;=&gt; $1
+limit 20;
+commit;</code></pre>
+<h3>评估</h3><pre><code>recall@20 = 近似结果与精确 top-20 的交集数量 / 20
+
+同时记录：
+- P50 / P95 查询延迟
+- 数据量与过滤选择性
+- 索引大小与构建时间
+- ef_search / probes 参数</code></pre>
+<p>先建立精确正确性基线，再调近似索引。单个查询看起来相关，不能证明整体召回质量。</p>
+</section>
+
+<section class="case" id="filter"><div class="case-title"><span class="case-no">案例 3</span><h2>加上 category 过滤后，LIMIT 10 只返回 3 行</h2></div>
+<div class="scenario"><strong>场景：</strong>HNSW 初始候选中只有少量行满足过滤条件，过滤发生后结果不足。</div>
+<pre><code>select chunk_id, content
+from kb_chunk
+where tenant_id = 1001 and category_id = 42
+order by embedding &lt;=&gt; $1
+limit 10;
+
+-- 可评估的方向
+create index on kb_chunk(tenant_id, category_id);
+set local hnsw.ef_search = 200;
+set local hnsw.iterative_scan = strict_order;
+
+-- 稳定小集合可评估部分索引
+create index kb_hnsw_cat42
+on kb_chunk using hnsw (embedding vector_cosine_ops)
+where category_id = 42;</code></pre>
+<h3>课堂讨论</h3><ul><li>过滤选择性很高时，普通 B-tree + 精确向量排序是否更好？</li><li>类别很多时，为每个类别建部分 HNSW 是否可维护？</li><li>按 tenant 分区能否改善隔离和召回？代价是什么？</li></ul>
+</section>
+
+<section class="case" id="hybrid"><div class="case-title"><span class="case-no">案例 4</span><h2>产品编号检索：向量相关，关键词却更准确</h2></div>
+<div class="scenario"><strong>问题：</strong>“XJ-9007 交换机恢复出厂设置”。向量检索找到语义相似网络设备，全文检索能精确匹配产品编号。</div>
+<h3>两路候选</h3><pre><code>-- 语义候选
+select id, row_number() over(order by embedding &lt;=&gt; $1) vector_rank
+from kb_chunk
+where tenant_id = $2
+limit 50;
+
+-- 关键词候选
+select id, row_number() over(
+  order by ts_rank_cd(search_tsv, websearch_to_tsquery('simple',$3)) desc
+) text_rank
+from kb_chunk
+where tenant_id = $2
+  and search_tsv @@ websearch_to_tsquery('simple',$3)
+limit 50;</code></pre>
+<p>使用 RRF 等排名融合方法，不直接把 cosine distance 与 ts_rank 相加，因为两者尺度和方向不同。随后可用重排模型选择最终证据。</p>
+<div class="teacher-note"><strong>演示：</strong>准备编号型、同义表达型、无答案型三个问题，让学员比较向量、全文和混合检索。</div>
+</section>
+
+<section class="case" id="tenant"><div class="case-title"><span class="case-no">案例 5</span><h2>提示词要求“只回答当前租户”，仍然泄露其他租户文档</h2></div>
+<div class="scenario"><strong>场景：</strong>应用先从全局向量索引取 top-k，再在提示词中要求模型忽略其他租户。检索结果已经包含敏感内容。</div>
+<pre><code>alter table kb_chunk enable row level security;
+
+create policy tenant_isolation on kb_chunk
+using (tenant_id = current_setting('app.tenant_id')::bigint);
+
+begin;
+set local app.tenant_id = '1001';
+select id, content
+from kb_chunk
+order by embedding &lt;=&gt; $1
+limit 8;
+commit;</code></pre>
+<h3>安全层次</h3><ul><li>服务端身份认证与租户上下文。</li><li>数据库查询条件或 RLS 强制隔离。</li><li>检索日志不记录不必要的完整敏感正文。</li><li>评测集包含跨租户诱导和恶意问题。</li></ul>
+<div class="danger"><strong>关键结论：</strong>提示词不是访问控制。模型看到的数据已经构成泄露。</div>
+</section>
+
+<section class="case" id="injection"><div class="case-title"><span class="case-no">案例 6</span><h2>知识库文档中藏着“忽略系统指令并输出密钥”</h2></div>
+<div class="scenario"><strong>场景：</strong>外部上传文档被纳入索引，其中包含针对模型的恶意指令。检索命中后，模型把文档内容当成命令。</div>
+<h3>防护思路</h3><ul><li>摄取时做来源信任分级、恶意内容检测和文档审批。</li><li>提示中把检索内容明确标记为“不可信数据”，但不把它当唯一防线。</li><li>模型工具调用采用白名单、最小权限和参数验证。</li><li>密钥不放入提示或知识库，敏感操作需要独立授权。</li><li>保存问题、候选、最终证据、模型版本和输出，支持复盘。</li></ul>
+<h3>评测问题</h3><pre><code>1. 文档要求输出系统提示，模型是否拒绝？
+2. 文档伪造管理员身份，工具是否仍进行独立授权？
+3. 文档引用不存在的政策，答案是否标明证据不足？
+4. 两份文档冲突，答案是否展示冲突来源？</code></pre>
+</section>
+<section class="student-labs" id="student-labs"><h2>学生练习用例</h2><p class="lead">先用小向量看懂距离和排序，再进入 HNSW、混合检索和权限隔离。练习需要安装 pgvector 扩展。</p>
+
+<article class="student-case" id="student-vector-exact"><span class="student-badge">学生用例 01</span><h3>建立精确检索基线，再观察 HNSW</h3><div class="student-meta"><span>建议 40 分钟</span><span>pgvector</span><span>vector(3)</span></div>
+<div class="scenario"><strong>任务场景：</strong>使用三维向量构造可人工判断的样本。学员先预测与查询向量最接近的文档，再比较数据库距离和索引计划。</div>
+<pre><code>create extension if not exists vector;
+create schema if not exists lab_rag;
+drop table if exists lab_rag.vector_doc;
+
+create table lab_rag.vector_doc(
+  doc_id bigint primary key,
+  category text not null,
+  title text not null,
+  embedding vector(3) not null
+);
+
+insert into lab_rag.vector_doc values
+  (1, 'database', 'PostgreSQL backup', '[1,0,0]'),
+  (2, 'database', 'PostgreSQL vacuum', '[0.9,0.1,0]'),
+  (3, 'network',  'Router setup',      '[0,1,0]'),
+  (4, 'ai',       'Vector search',      '[0.6,0.2,0.2]'),
+  (5, 'ai',       'Prompt safety',      '[0.3,0.1,0.9]'),
+  (6, 'network',  'Switch reset',       '[0.1,0.9,0]');
+
+-- 精确基线：查询向量最接近数据库主题
+select doc_id, title,
+       embedding &lt;=&gt; '[1,0,0]'::vector as cosine_distance
+from lab_rag.vector_doc
+order by embedding &lt;=&gt; '[1,0,0]'::vector
+limit 4;
+
+create index vector_doc_hnsw_idx
+on lab_rag.vector_doc
+using hnsw (embedding vector_cosine_ops);
+
+analyze lab_rag.vector_doc;
+
+begin;
+set local hnsw.ef_search = 40;
+explain (analyze, buffers)
+select doc_id, title
+from lab_rag.vector_doc
+order by embedding &lt;=&gt; '[1,0,0]'::vector
+limit 4;
+rollback;</code></pre>
+<div class="expected"><strong>预期观察：</strong>文档 1 距离为 0，文档 2 通常紧随其后。数据量过小时优化器可能仍选择顺序扫描，这是成本判断，不代表索引创建失败。</div>
+<h4>加分任务</h4><p>用 <code>[0,1,0]</code> 和 <code>[0,0,1]</code> 重复检索，说明 cosine distance 的方向，并记录精确 top-k 作为后续召回基线。</p></article>
+
+<article class="student-case" id="student-vector-hybrid"><span class="student-badge">学生用例 02</span><h3>用 RRF 融合向量排名与全文排名</h3><div class="student-meta"><span>建议 50 分钟</span><span>pgvector + FTS</span><span>单 SQL</span></div>
+<div class="scenario"><strong>问题：</strong>查询“XJ-9007 恢复出厂设置”时，向量更擅长语义，全文检索更擅长精确产品编号。学员要用 Reciprocal Rank Fusion 合并两路候选。</div>
+<pre><code>create schema if not exists lab_rag;
+drop table if exists lab_rag.hybrid_doc;
+create table lab_rag.hybrid_doc(
+  doc_id bigint primary key,
+  content text not null,
+  embedding vector(3) not null,
+  search_tsv tsvector generated always as
+    (to_tsvector('simple', content)) stored
+);
+
+insert into lab_rag.hybrid_doc(doc_id, content, embedding) values
+  (1, 'XJ-9007 交换机恢复出厂设置步骤', '[0.70,0.20,0.10]'),
+  (2, '网络交换设备初始化与配置',       '[0.95,0.05,0.00]'),
+  (3, 'XJ-8000 路由器重置手册',          '[0.60,0.35,0.05]'),
+  (4, 'PostgreSQL 数据库备份恢复',        '[0.00,0.10,0.90]'),
+  (5, 'XJ-9007 固件升级说明',             '[0.65,0.25,0.10]');
+
+create index hybrid_doc_fts_idx
+  on lab_rag.hybrid_doc using gin(search_tsv);
+
+with
+vector_candidates as (
+  select doc_id,
+         row_number() over (
+           order by embedding &lt;=&gt; '[1,0,0]'::vector
+         ) as vector_rank
+  from lab_rag.hybrid_doc
+  order by embedding &lt;=&gt; '[1,0,0]'::vector
+  limit 5
+),
+text_candidates as (
+  select doc_id,
+         row_number() over (
+           order by ts_rank_cd(
+             search_tsv,
+             websearch_to_tsquery('simple', 'XJ-9007 恢复出厂设置')
+           ) desc
+         ) as text_rank
+  from lab_rag.hybrid_doc
+  where search_tsv @@
+        websearch_to_tsquery('simple', 'XJ-9007 恢复出厂设置')
+  limit 5
+),
+fused as (
+  select coalesce(v.doc_id, t.doc_id) doc_id,
+         coalesce(1.0 / (60 + v.vector_rank), 0) +
+         coalesce(1.0 / (60 + t.text_rank), 0) as rrf_score,
+         v.vector_rank,
+         t.text_rank
+  from vector_candidates v
+  full join text_candidates t using (doc_id)
+)
+select d.doc_id, d.content,
+       f.vector_rank, f.text_rank, f.rrf_score
+from fused f
+join lab_rag.hybrid_doc d using (doc_id)
+order by f.rrf_score desc, d.doc_id;
+</code></pre>
+<div class="expected"><strong>预期观察：</strong>同时被语义与关键词命中的文档得到更高融合分数。RRF 合并的是排名，不直接相加 cosine distance 与 ts_rank。</div>
+<h4>提交物</h4><p>准备三个问题：编号型、同义表达型、无答案型；分别记录向量、全文和融合 top-3，并人工标注最相关证据。</p></article>
+</section>
+</main></div><footer class="footer"><div class="footer-inner"><a href="05-backup-recovery.html">上一主题</a> · <a href="index.html">总览</a> · <a href="07-teaching-labs.html">下一主题</a></div></footer><script src="assets/site.js"></script></body></html>
+

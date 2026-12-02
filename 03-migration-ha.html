@@ -1,0 +1,198 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>迁移、复制与高可用｜PostgreSQL 进阶训练营</title><link rel="stylesheet" href="assets/style.css"></head><body>
+<header class="topbar"><div class="topbar-inner"><a class="brand" href="index.html">PostgreSQL <span>进阶训练营</span></a><nav class="nav"><a href="index.html">总览</a><a href="01-foundation.html">基础架构</a><a href="02-storage-mvcc.html">存储与 MVCC</a><a aria-current="page" href="03-migration-ha.html">迁移与高可用</a><a href="04-performance.html">性能调优</a><a href="05-backup-recovery.html">备份恢复</a><a href="06-pgvector-rag.html">pgvector 与 RAG</a><a href="07-teaching-labs.html">课堂实验</a></nav></div></header>
+<section class="hero"><div class="hero-inner"><div class="eyebrow">Module 03</div><h1>迁移、复制与高可用</h1><p>用跨版本迁移、异构语义差异、复制延迟、槽滞留与脑裂案例说明“把数据搬过去”和“让系统安全切换”是两件事。</p><div class="version">配套课件：第 43–50 页</div></div></section>
+<div class="layout"><aside class="toc"><strong>本页案例</strong><a href="#pg2pg">跨版本不停机迁移</a><a href="#oracle">Oracle 语义差异</a><a href="#mysql">MySQL 宽松数据</a><a href="#lag">复制延迟分段</a><a href="#slot">废弃槽滞留 WAL</a><a href="#splitbrain">VIP 切换与脑裂</a><a href="#student-labs">学生练习用例</a></aside><main>
+<section><h2>讲授目标</h2><p class="lead">让学员在迁移或切换方案中明确一致性边界、不可自动转换项、潜在数据损失和旧主隔离方式。</p></section>
+
+<section class="case" id="pg2pg"><div class="case-title"><span class="case-no">案例 1</span><h2>PostgreSQL 14 迁移到 18，停机窗口只有 10 分钟</h2></div>
+<div class="scenario"><strong>场景：</strong>数据库 2 TB，业务无法接受 dump/restore 的完整停机。目标环境网络可达，但扩展版本和排序规则不同。</div>
+<h3>方案讨论</h3><table><tr><th>路径</th><th>优点</th><th>限制</th></tr><tr><td>pg_upgrade</td><td>数据文件转换快</td><td>需要旧数据目录可访问，切换与回滚设计复杂</td></tr><tr><td>逻辑复制</td><td>可长时间追增量，停写窗口短</td><td>DDL、序列、大对象和部分对象不自动复制</td></tr><tr><td>dump/restore</td><td>逻辑清理彻底，选择性强</td><td>大库恢复窗口可能太长</td></tr></table>
+<h3>逻辑迁移骨架</h3><pre><code>-- 源库：创建 publication
+create publication app_pub for tables in schema app;
+
+-- 目标库：先迁移 Schema、扩展、角色与权限
+create subscription app_sub
+connection 'host=source dbname=appdb user=repl ...'
+publication app_pub
+with (copy_data = true, create_slot = true);
+
+-- 切换前检查
+select * from pg_stat_subscription;
+select * from pg_replication_slots;</code></pre>
+<h3>切换清单</h3><ol class="example-steps"><li>冻结 DDL，记录不自动复制对象清单。</li><li>完成初始同步并追平增量。</li><li>短暂停写，确认订阅追到一致边界。</li><li>同步序列值、验证关键聚合、权限和应用行为。</li><li>切流后保留可回滚窗口，避免双写。</li></ol>
+</section>
+
+<section class="case" id="oracle"><div class="case-title"><span class="case-no">案例 2</span><h2>Oracle 空字符串迁移后变成 PostgreSQL 空字符串</h2></div>
+<div class="scenario"><strong>场景：</strong>Oracle 应用把空字符串当作 NULL。迁移后唯一约束、查询条件与 PL/SQL 逻辑出现差异。</div>
+<table><tr><th>对象/行为</th><th>Oracle</th><th>PostgreSQL 迁移关注点</th></tr><tr><td>空字符串</td><td>字符上下文通常视为 NULL</td><td><code>''</code> 与 NULL 不同</td></tr><tr><td>NUMBER</td><td>通用数字类型</td><td>按精度与范围映射 integer/bigint/numeric</td></tr><tr><td>DATE</td><td>包含日期和时间</td><td>常需映射 timestamp，而不是 date</td></tr><tr><td>包</td><td>Package state 与成员</td><td>需重构 Schema、函数或服务层</td></tr></table>
+<pre><code>-- 数据质量检查示例
+select count(*) filter (where customer_code is null) null_count,
+       count(*) filter (where customer_code = '') empty_count
+from migrated.customer;
+
+-- 在迁移层明确转换，而不是依赖隐式行为
+select nullif(customer_code, '') as customer_code
+from staging.customer;</code></pre>
+<div class="teacher-note"><strong>讲师提示：</strong>让学员列出“工具显示 95% 自动转换”仍不能证明什么。答案应包含业务语义、回归测试、性能和运维可接管性。</div>
+</section>
+
+<section class="case" id="mysql"><div class="case-title"><span class="case-no">案例 3</span><h2>MySQL 零日期和无符号整数无法导入</h2></div>
+<div class="scenario"><strong>场景：</strong>旧系统存在 <code>0000-00-00</code>、unsigned bigint、大小写不一致字符串，以及依赖宽松 GROUP BY 的 SQL。</div>
+<h3>分层处理</h3><ul><li><strong>扫描：</strong>先统计非法日期、越界值和字符集错误。</li><li><strong>落地：</strong>导入 staging 表时暂用 text 保存原值。</li><li><strong>转换：</strong>显式处理 NULL、范围和默认值。</li><li><strong>验收：</strong>对分页、事务隔离、错误码和唯一性做应用回归。</li></ul>
+<pre><code>select
+  count(*) filter (where source_date = '0000-00-00') zero_date_rows,
+  max(unsigned_id::numeric) max_id
+from staging.mysql_order;
+
+insert into app.orders(id, order_date)
+select unsigned_id::numeric,
+       case when source_date = '0000-00-00' then null
+            else source_date::date end
+from staging.mysql_order;</code></pre>
+<p class="answer">原大纲中的“把 MySQL PL/SQL 转换”表述不准确。MySQL 存储程序与 PostgreSQL PL/pgSQL 是不同语法和执行模型。</p>
+</section>
+
+<section class="case" id="lag"><div class="case-title"><span class="case-no">案例 4</span><h2>备库延迟 20 分钟，瓶颈到底在网络还是重放</h2></div>
+<div class="scenario"><strong>场景：</strong>监控只显示 replay lag。运维准备扩容网络，但备库 CPU 和数据盘延迟也很高。</div>
+<pre><code>-- 主库
+select application_name, state, sync_state,
+       sent_lsn, write_lsn, flush_lsn, replay_lsn,
+       pg_size_pretty(pg_wal_lsn_diff(sent_lsn, write_lsn)) send_gap,
+       pg_size_pretty(pg_wal_lsn_diff(write_lsn, flush_lsn)) flush_gap,
+       pg_size_pretty(pg_wal_lsn_diff(flush_lsn, replay_lsn)) replay_gap
+from pg_stat_replication;
+
+-- 备库
+select pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn(),
+       now() - pg_last_xact_replay_timestamp() replay_time_gap;</code></pre>
+<h3>解释模板</h3><ul><li>sent 与 write 差距大：网络或接收侧拥塞。</li><li>write 与 flush 差距大：备库 WAL 磁盘刷盘慢。</li><li>flush 与 replay 差距大：重放 CPU、数据盘、恢复冲突或 WAL 模式导致。</li><li>低流量时“时间差”会继续增长，必须同时看字节差。</li></ul>
+</section>
+
+<section class="case" id="slot"><div class="case-title"><span class="case-no">案例 5</span><h2>下线的备库仍保留复制槽，主库磁盘持续增长</h2></div>
+<div class="scenario"><strong>场景：</strong>备库停机维护一周，物理槽 inactive。业务高峰每日产生 600 GB WAL。</div>
+<pre><code>select slot_name, active, restart_lsn, wal_status,
+       safe_wal_size,
+       pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) retained
+from pg_replication_slots;
+
+show max_slot_wal_keep_size;</code></pre>
+<h3>决策问题</h3><ul><li>备库是否必须从现有位置追赶，还是可接受重建？</li><li>归档是否完整，能否从归档补齐而不占主库 pg_wal？</li><li>删除槽后，备库重连所需 WAL 是否仍可获得？</li><li>设置保留上限后，团队是否接受槽失效与重建成本？</li></ul>
+</section>
+
+<section class="case" id="splitbrain"><div class="case-title"><span class="case-no">案例 6</span><h2>Keepalived 已漂移 VIP，旧主仍在接受写入</h2></div>
+<div class="scenario"><strong>场景：</strong>主库与管理网络断开，但仍能服务部分应用网段。Keepalived 把 VIP 漂到备库并执行 promote，形成两个可写主库。</div>
+<h3>职责拆分</h3><div class="flow"><div>PostgreSQL<br>复制与 promote</div><div class="connector"></div><div>协调层<br>领导权与拓扑</div><div class="connector"></div><div>Fencing<br>隔离旧主</div><div class="connector"></div><div>路由<br>VIP/Proxy/DNS</div></div>
+<p>Keepalived 解决入口地址，不理解 WAL 时间线、同步状态或谁拥有领导权。安全自动切换通常需要 Patroni/DCS 等协调机制和 watchdog/STONITH 等 fencing。</p>
+<pre><code>-- 切换后确认时间线和恢复状态
+select pg_is_in_recovery();
+select timeline_id from pg_control_checkpoint();
+
+-- 旧主重新加入前评估 pg_rewind 条件
+pg_rewind --target-pgdata=/data/pg18/main \
+          --source-server='host=new-primary dbname=postgres ...'</code></pre>
+<div class="danger"><strong>课堂结论：</strong>“VIP 已切换”不能作为数据库故障切换成功的证据。验收必须包含旧主隔离、写入验证、潜在数据损失、客户端重连和旧主回收。</div>
+</section>
+<section class="student-labs" id="student-labs"><h2>学生练习用例</h2><p class="lead">迁移练习不只要求数据“能导入”，还要输出语义差异清单、切换证据和可回退条件。</p>
+
+<article class="student-case" id="student-migration-clean"><span class="student-badge">学生用例 01</span><h3>清洗零日期、空字符串和越界整数</h3><div class="student-meta"><span>建议 45 分钟</span><span>单会话</span><span>异构迁移暂存层</span></div>
+<div class="scenario"><strong>任务场景：</strong>源系统导出的 CSV 把日期、金额和 ID 都作为文本。学员需要先找出异常行，再用明确规则写入强类型目标表，不能依赖隐式转换。</div>
+<pre><code>create schema if not exists lab_migration;
+drop table if exists lab_migration.customer_stage;
+drop table if exists lab_migration.customer_target;
+
+create table lab_migration.customer_stage(
+  source_id text,
+  customer_name text,
+  birthday_raw text,
+  credit_raw text
+);
+
+insert into lab_migration.customer_stage values
+  ('1', 'Alice', '1990-05-02', '1200.50'),
+  ('2', '',      '0000-00-00', ''),
+  ('3', 'Bob',   '2026-02-30', '-20'),
+  ('4294967295', 'Carol', '1988-11-03', '999.99');
+
+-- 先生成异常报告，不直接 cast
+select *,
+       source_id !~ '^[0-9]+$' as bad_id_format,
+       birthday_raw in ('', '0000-00-00') as zero_or_empty_date,
+       birthday_raw !~ '^\d{4}-\d{2}-\d{2}$' as bad_date_format,
+       credit_raw !~ '^-?\d+(\.\d+)?$' as bad_credit_format
+from lab_migration.customer_stage;
+
+create table lab_migration.customer_target(
+  customer_id bigint primary key,
+  customer_name text,
+  birthday date,
+  credit numeric(12,2) check (credit >= 0)
+);
+
+-- 只迁移符合已批准规则的行
+insert into lab_migration.customer_target
+  (customer_id, customer_name, birthday, credit)
+select source_id::bigint,
+       nullif(btrim(customer_name), ''),
+       case
+         when birthday_raw in ('', '0000-00-00') then null
+         when birthday_raw in ('1990-05-02', '1988-11-03')
+           then birthday_raw::date
+         else null
+       end,
+       nullif(credit_raw, '')::numeric(12,2)
+from lab_migration.customer_stage
+where credit_raw ~ '^\d+(\.\d+)?$';
+
+select * from lab_migration.customer_target order by customer_id;</code></pre>
+<div class="expected"><strong>预期观察：</strong>空字符串通过 <code>nullif</code> 映射为 NULL；零日期和非法日期不能直接转为 PostgreSQL date；32 位无符号上限需要 bigint；负数被迁移规则或 CHECK 拒绝。</div>
+<h4>提交物</h4><p>提交数据质量报告，逐项说明“拒绝、置空、修正或人工复核”的业务依据，而不是只给转换 SQL。</p></article>
+
+<article class="student-case" id="student-migration-cutover"><span class="student-badge">学生用例 02</span><h3>为逻辑迁移准备切换验收 SQL</h3><div class="student-meta"><span>建议 40 分钟</span><span>源库 + 目标库</span><span>逻辑复制切换</span></div>
+<div class="scenario"><strong>任务场景：</strong>逻辑复制已运行数天，计划在 10 分钟停写窗口内切换。学员必须准备一组可复制的 SQL，证明订阅追平、行数一致、关键聚合一致和序列不会回退。</div>
+<pre><code>-- 源库：确认 publication 范围
+select schemaname, tablename
+from pg_publication_tables
+where pubname = 'app_pub'
+order by schemaname, tablename;
+
+-- 目标库：观察订阅 worker 和 LSN
+select subname, pid, relid::regclass,
+       received_lsn, latest_end_lsn,
+       latest_end_time
+from pg_stat_subscription
+order by subname, relid;
+
+-- 两端分别执行：保存业务验收摘要
+select count(*) row_count,
+       min(order_id) min_id,
+       max(order_id) max_id,
+       sum(amount) total_amount,
+       count(*) filter (where status = 'paid') paid_count
+from app.orders;
+
+-- 两端分别按日核对，避免只比较一个总数
+select created_at::date business_date,
+       count(*) row_count,
+       sum(amount) total_amount
+from app.orders
+where created_at >= current_date - 7
+group by created_at::date
+order by business_date;
+
+-- 停写且订阅追平后，在目标库校准 identity/serial 序列
+select setval(
+  pg_get_serial_sequence('app.orders', 'order_id'),
+  (select max(order_id) from app.orders),
+  true
+);
+
+-- 目标库切流前的身份指纹
+select current_database(),
+       inet_server_addr(), inet_server_port(),
+       pg_is_in_recovery(),
+       current_setting('server_version');</code></pre>
+<div class="expected"><strong>预期观察：</strong>逻辑复制状态正常不等于业务一致；DDL、序列、权限和未加入 publication 的表都需要独立验证。切换后必须能从连接端确认自己进入目标实例。</div>
+<h4>思考题</h4><ul><li>大表逐行校验为什么可能超过停机窗口？</li><li>如何设计分桶校验，兼顾速度与发现差异的能力？</li><li>切换失败后，源库重新开放写入的条件是什么？</li></ul></article>
+</section>
+</main></div><footer class="footer"><div class="footer-inner"><a href="02-storage-mvcc.html">上一主题</a> · <a href="index.html">总览</a> · <a href="04-performance.html">下一主题</a></div></footer><script src="assets/site.js"></script></body></html>
+

@@ -1,0 +1,210 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>课堂实验与考核｜PostgreSQL 进阶训练营</title><link rel="stylesheet" href="assets/style.css"></head><body>
+<header class="topbar"><div class="topbar-inner"><a class="brand" href="index.html">PostgreSQL <span>进阶训练营</span></a><nav class="nav"><a href="index.html">总览</a><a href="01-foundation.html">基础架构</a><a href="02-storage-mvcc.html">存储与 MVCC</a><a href="03-migration-ha.html">迁移与高可用</a><a href="04-performance.html">性能调优</a><a href="05-backup-recovery.html">备份恢复</a><a href="06-pgvector-rag.html">pgvector 与 RAG</a><a aria-current="page" href="07-teaching-labs.html">课堂实验</a></nav></div></header>
+<section class="hero"><div class="hero-inner"><div class="eyebrow">Module 07</div><h1>课堂实验、故障注入与考核</h1><p>将课件内容转成可以分组讨论、现场演示和课后考核的教学活动。实验命令是讲师脚本，不承诺在未适配环境中直接运行。</p><div class="version">配套课件：第 83–94 页｜配套 SQL：labs/postgresql_advanced_camp.sql</div></div></section>
+<div class="layout"><aside class="toc"><strong>本页目录</strong><a href="#lab1">权限实验</a><a href="#lab2">MVCC/Vacuum</a><a href="#lab3">执行计划</a><a href="#lab4">复制切换</a><a href="#lab5">PITR</a><a href="#lab6">向量检索</a><a href="#student-labs">学生练习用例</a><a href="#faults">故障卡</a><a href="#quiz">场景题</a><a href="#rubric">评分</a></aside><main>
+<section><h2>课堂组织建议</h2><p class="lead">每组 3–4 人，分别担任操作员、观察员、记录员和审查员。</p><ul><li>操作员只执行组内批准的命令。</li><li>观察员负责记录指标、日志和时间点。</li><li>记录员维护事件时间线和结论。</li><li>审查员在破坏性操作前要求说明目标、风险和回滚方式。</li></ul>
+<div class="warning"><strong>本交付不做环境验证：</strong>正式授课前，讲师应根据 PostgreSQL 主版本、操作系统、扩展和目录重新预演。</div></section>
+
+<section class="case" id="lab1"><div class="case-title"><span class="case-no">实验 1 · 45 分钟</span><h2>角色、默认权限与 RLS</h2></div>
+<h3>任务</h3><ol><li>创建 owner、read-only、read-write 和 login 角色。</li><li>让管理员错误地为自己配置默认权限。</li><li>由 owner 创建新表，观察只读角色失败。</li><li>修正默认权限，并为 tenant_id 添加 RLS。</li></ol>
+<pre><code>-- 故障注入：管理员而不是 app_owner 执行
+alter default privileges in schema app
+  grant select on tables to app_ro;
+
+set role app_owner;
+create table app.new_feature(id bigint primary key);
+reset role;
+
+-- 观察权限
+select has_table_privilege('app_ro','app.new_feature','select');</code></pre>
+<h3>验收</h3><ul><li>学员能解释默认权限绑定哪个创建者。</li><li>使用 app_ro 只能读取指定租户数据。</li><li>能指出对象 owner 为什么是特殊权限主体。</li></ul>
+</section>
+
+<section class="case" id="lab2"><div class="case-title"><span class="case-no">实验 2 · 60 分钟</span><h2>长事务、HOT 与 Vacuum</h2></div>
+<h3>双会话脚本</h3><pre><code>-- 会话 A
+begin isolation level repeatable read;
+select count(*) from camp.mvcc_demo;
+-- 保持事务不提交
+
+-- 会话 B
+update camp.mvcc_demo set payload = payload || 'x';
+vacuum (verbose, analyze) camp.mvcc_demo;
+
+select n_tup_upd, n_tup_hot_upd, n_dead_tup
+from pg_stat_user_tables where relname='mvcc_demo';</code></pre>
+<h3>讲师观察点</h3><ul><li>会话 A 的 backend_xmin 与事务年龄。</li><li>会话 A 结束前后 VACUUM 可回收范围。</li><li>修改索引列与非索引列时 HOT 比例。</li><li>fillfactor 带来的空间与更新取舍。</li></ul>
+<h3>复盘题</h3><p class="answer">“提高 autovacuum_max_workers 能否解决本案例？”答题方向：不能突破旧快照边界，可能只增加无效扫描和 I/O。</p>
+</section>
+
+<section class="case" id="lab3"><div class="case-title"><span class="case-no">实验 3 · 60 分钟</span><h2>统计误估与连接算法</h2></div>
+<h3>任务</h3><ol class="example-steps"><li>运行包含相关列条件的查询，保存计划。</li><li>圈出 estimated rows 与 actual rows 偏差最大的低层节点。</li><li>创建扩展统计并 ANALYZE。</li><li>比较计划、Buffers、loops 和总耗时。</li><li>说明计划未变化时，统计是否仍然改善。</li></ol>
+<pre><code>explain (analyze, buffers, settings, summary)
+select * from camp.order_fact
+where region_id = 20 and status = 'cancelled';
+
+create statistics order_fact_region_status (dependencies, mcv)
+on region_id, status from camp.order_fact;
+analyze camp.order_fact;</code></pre>
+<h3>评分重点</h3><p>不能只说“新计划更快”。必须说明估算变化、计划选择的因果关系、测试数据是否代表生产，以及新统计的维护成本。</p>
+</section>
+
+<section class="case" id="lab4"><div class="case-title"><span class="case-no">实验 4 · 90 分钟</span><h2>流复制、槽滞留与受控切换</h2></div>
+<h3>故障注入顺序</h3><ol><li>暂停备库 WAL 重放，持续在主库写入。</li><li>观察 sent/write/flush/replay LSN 与槽保留量。</li><li>恢复重放并计时追平。</li><li>执行计划内 switchover，而不是模拟网络脑裂。</li><li>验证旧主停止写入，并按新拓扑重建。</li></ol>
+<pre><code>-- 备库：仅实验环境
+select pg_wal_replay_pause();
+select pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn();
+
+-- 主库
+select application_name, sent_lsn, write_lsn, flush_lsn, replay_lsn
+from pg_stat_replication;
+select slot_name, active, restart_lsn from pg_replication_slots;
+
+-- 恢复重放
+select pg_wal_replay_resume();</code></pre>
+<div class="danger"><strong>禁止课堂随意模拟：</strong>在缺少 fencing 的环境中让两个节点同时可写。脑裂应通过架构推演或隔离实验演示。</div>
+</section>
+
+<section class="case" id="lab5"><div class="case-title"><span class="case-no">实验 5 · 90 分钟</span><h2>误删表的 PITR</h2></div>
+<h3>角色分工</h3><ul><li>A 组制造业务写入并记录命名恢复点。</li><li>B 组执行误删并记录数据库时间、日志和 LSN。</li><li>C 组在隔离目录恢复。</li><li>D 组验收并把所需数据导回。</li></ul>
+<pre><code>select pg_create_restore_point('before_drop_orders');
+select clock_timestamp(), pg_current_wal_lsn();
+
+-- 故障注入，仅实验库
+drop table camp.order_recovery_demo;
+
+# 恢复副本配置示意
+recovery_target_name = 'before_drop_orders'
+recovery_target_action = 'pause'</code></pre>
+<h3>验收问题</h3><ul><li>为什么不直接覆盖当前生产目录？</li><li>恢复到时间、LSN 和命名点分别需要什么证据？</li><li>恢复后如何确认不是错误时间线？</li><li>如何合并恢复数据而不覆盖误删之后的其他正确写入？</li></ul>
+</section>
+
+<section class="case" id="lab6"><div class="case-title"><span class="case-no">实验 6 · 75 分钟</span><h2>精确检索、HNSW 与过滤召回</h2></div>
+<h3>任务</h3><ol><li>准备至少 100 个带 tenant/category 的文档块和 10 个标注问题。</li><li>用精确检索保存 top-k 作为参考。</li><li>创建 HNSW，测试不同 ef_search。</li><li>加入 category 过滤，观察返回不足或召回下降。</li><li>尝试迭代扫描、普通索引、部分索引或分区方案。</li></ol>
+<pre><code>create index kb_hnsw_cos
+on camp.kb_chunk using hnsw (embedding vector_cosine_ops);
+
+begin;
+set local hnsw.ef_search = 40;
+select id from camp.kb_chunk
+where tenant_id = 1 and category_id = 42
+order by embedding &lt;=&gt; $1 limit 10;
+rollback;</code></pre>
+<h3>报告字段</h3><p>数据量、过滤选择性、索引大小、构建时间、参数、recall@10、P50/P95，以及跨租户结果数必须同时记录。</p>
+</section>
+
+<section class="student-labs" id="student-labs"><h2>学生独立挑战用例</h2><p class="lead">这两题用于个人考核：讲师只给现象，不先给根因；学员必须提交 SQL 证据、处置建议和风险说明。</p>
+
+<article class="student-case" id="student-lab-blocking"><span class="student-badge">学生用例 01</span><h3>定位谁阻塞了订单更新</h3><div class="student-meta"><span>建议 35 分钟</span><span>三个会话</span><span>锁与阻塞链</span></div>
+<div class="scenario"><strong>只给学员的现象：</strong>订单 1001 的更新一直不返回，数据库 CPU 很低。学员不能直接终止会话，必须先给出阻塞链和事务风险。</div>
+<pre><code>-- 准备阶段
+create schema if not exists lab_exam;
+drop table if exists lab_exam.orders;
+create table lab_exam.orders(
+  order_id bigint primary key,
+  status text not null,
+  updated_at timestamptz not null default clock_timestamp()
+);
+insert into lab_exam.orders values (1001, 'new', clock_timestamp());
+
+-- 会话 A：制造未提交事务
+begin;
+update lab_exam.orders
+set status = 'processing', updated_at = clock_timestamp()
+where order_id = 1001;
+-- 保持事务不提交
+
+-- 会话 B：会等待会话 A 的行锁
+begin;
+update lab_exam.orders
+set status = 'paid', updated_at = clock_timestamp()
+where order_id = 1001;
+
+-- 会话 C：诊断，不执行终止
+select a.pid,
+       a.usename,
+       a.application_name,
+       a.state,
+       a.wait_event_type,
+       a.wait_event,
+       now() - a.xact_start as xact_age,
+       pg_blocking_pids(a.pid) as blocking_pids,
+       left(a.query, 120) as query
+from pg_stat_activity a
+where a.datname = current_database()
+order by a.xact_start nulls last;
+
+select blocked.pid blocked_pid,
+       blocker.pid blocker_pid,
+       blocked.query blocked_query,
+       blocker.query blocker_query
+from pg_stat_activity blocked
+cross join lateral unnest(pg_blocking_pids(blocked.pid)) bpid
+join pg_stat_activity blocker on blocker.pid = bpid;
+
+select locktype, relation::regclass, mode, granted, pid
+from pg_locks
+where pid in (
+  select pid from pg_stat_activity
+  where cardinality(pg_blocking_pids(pid)) > 0
+     or pid in (
+       select unnest(pg_blocking_pids(pid)) from pg_stat_activity
+     )
+)
+order by pid, granted;</code></pre>
+<div class="expected"><strong>验收标准：</strong>能指出会话 B 被会话 A 阻塞，区分等待者与阻塞者，并说明终止会话 A 会回滚哪些未提交修改。只给出 <code>pg_terminate_backend</code> 不得分。</div>
+<h4>提交物</h4><p>阻塞链截图、A/B 会话事务时间线、建议操作、操作前确认项，以及避免再次发生的超时或应用事务改造方案。</p></article>
+
+<article class="student-case" id="student-lab-stock"><span class="student-badge">学生用例 02</span><h3>设计不会超卖的库存扣减 SQL</h3><div class="student-meta"><span>建议 40 分钟</span><span>并发会话</span><span>原子 UPDATE</span></div>
+<div class="scenario"><strong>业务规则：</strong>库存不能小于 0。两个请求同时购买同一商品，每个请求购买 4 件，当前库存只有 5 件。</div>
+<pre><code>create schema if not exists lab_exam;
+drop table if exists lab_exam.inventory;
+create table lab_exam.inventory(
+  sku text primary key,
+  available_qty integer not null check (available_qty >= 0),
+  version bigint not null default 0
+);
+insert into lab_exam.inventory values ('XJ-9007', 5, 0);
+
+-- 风险写法：应用先 SELECT，再根据旧值 UPDATE
+begin;
+select available_qty
+from lab_exam.inventory
+where sku = 'XJ-9007';
+-- 应用判断 5 >= 4，随后准备更新
+update lab_exam.inventory
+set available_qty = available_qty - 4
+where sku = 'XJ-9007';
+commit;
+
+-- 推荐练习：把检查与扣减放在同一条 UPDATE
+update lab_exam.inventory
+set available_qty = available_qty - 4,
+    version = version + 1
+where sku = 'XJ-9007'
+  and available_qty >= 4
+returning sku, available_qty, version;
+
+-- 应用以返回行数判断成功；0 行表示库存不足
+select * from lab_exam.inventory where sku = 'XJ-9007';
+
+-- 重置后，让两个会话同时执行上面的原子 UPDATE
+update lab_exam.inventory
+set available_qty = 5, version = 0
+where sku = 'XJ-9007';</code></pre>
+<div class="expected"><strong>验收标准：</strong>两个并发原子 UPDATE 中只有一个返回行，另一个等待后发现条件不再满足并返回 0 行；最终库存为 1，不会出现负数。</div>
+<h4>加分任务</h4><ul><li>增加 request_id 和唯一约束，实现重试幂等。</li><li>说明 CHECK 约束能阻止负数，但为什么不能替代正确的业务返回值处理。</li><li>比较原子 UPDATE、SELECT FOR UPDATE 和 Serializable 三种方案。</li></ul></article>
+</section>
+
+<section id="faults"><h2>可抽取的故障卡</h2><table><tr><th>卡片</th><th>只给学员的现象</th><th>讲师掌握的根因</th></tr><tr><td>A</td><td>pg_wal 每小时增长 80 GB</td><td>归档权限失败 + inactive slot</td></tr><tr><td>B</td><td>Autovacuum 次数很多但表持续膨胀</td><td>BI 长事务持有旧快照</td></tr><tr><td>C</td><td>新表只读账号无权限</td><td>默认权限配置给了错误创建者</td></tr><tr><td>D</td><td>查询从 100 ms 变为 30 s</td><td>相关列误估导致 Nested Loop 放大</td></tr><tr><td>E</td><td>备库可连但延迟 25 分钟</td><td>WAL 已刷盘，重放受数据盘限制</td></tr><tr><td>F</td><td>向量 LIMIT 10 只返回 2 行</td><td>近似候选经过高选择性过滤后不足</td></tr></table></section>
+
+<section id="quiz"><h2>场景题与答题方向</h2>
+<h3>题 1：可以删除 inactive 复制槽吗</h3><p>要求学员先回答槽对应谁、备库是否还要续传、所需 WAL 是否在归档、删除后重建成本、磁盘剩余时间。没有这些事实不能直接给“可以/不可以”。</p>
+<h3>题 2：为什么 Index Only Scan 还有 Heap Fetches</h3><p>答题方向：VM 的 all-visible 位不足；页面近期被修改；vacuum 尚未更新；并发修改会清除可见性位。</p>
+<h3>题 3：把 synchronous_commit 关掉是否会丢数据</h3><p>答题方向：事务提交确认可能早于本地 WAL 持久化，数据库崩溃可能丢失最近已向客户端报告成功的事务，但不会造成数据库物理不一致。必须区分该参数与 fsync。</p>
+<h3>题 4：有流复制为什么还要备份</h3><p>答题方向：误删、逻辑错误和勒索操作会复制到备库；复制不提供长期历史、不可变副本和任意恢复点。</p>
+<h3>题 5：RAG 有引用就一定正确吗</h3><p>答题方向：检索可能漏召回、引用可能不支持结论、文档可能过期或冲突、模型可能错误归纳。需要引用一致性评估。</p>
+</section>
+
+<section id="rubric"><h2>综合案例评分</h2><table><tr><th>项目</th><th>权重</th><th>通过标准</th></tr><tr><td>现象定义</td><td>10%</td><td>有时间、范围、影响和可量化基线</td></tr><tr><td>证据</td><td>20%</td><td>区分事实与假设，保存计划、日志、LSN/XID 或指标</td></tr><tr><td>因果链</td><td>20%</td><td>解释机制，不只给经验结论</td></tr><tr><td>止损与风险</td><td>15%</td><td>说明副作用、授权边界和回滚条件</td></tr><tr><td>修复与验证</td><td>20%</td><td>在代表性环境验证并定义验收指标</td></tr><tr><td>复盘</td><td>15%</td><td>补充告警、容量、runbook 和负责人</td></tr></table></section>
+</main></div><footer class="footer"><div class="footer-inner"><a href="06-pgvector-rag.html">上一主题</a> · <a href="index.html">返回总览</a></div></footer><script src="assets/site.js"></script></body></html>
+

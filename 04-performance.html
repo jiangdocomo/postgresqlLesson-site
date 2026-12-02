@@ -1,0 +1,199 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>性能调优｜PostgreSQL 进阶训练营</title><link rel="stylesheet" href="assets/style.css"></head><body>
+<header class="topbar"><div class="topbar-inner"><a class="brand" href="index.html">PostgreSQL <span>进阶训练营</span></a><nav class="nav"><a href="index.html">总览</a><a href="01-foundation.html">基础架构</a><a href="02-storage-mvcc.html">存储与 MVCC</a><a href="03-migration-ha.html">迁移与高可用</a><a aria-current="page" href="04-performance.html">性能调优</a><a href="05-backup-recovery.html">备份恢复</a><a href="06-pgvector-rag.html">pgvector 与 RAG</a><a href="07-teaching-labs.html">课堂实验</a></nav></div></header>
+<section class="hero"><div class="hero-inner"><div class="eyebrow">Module 04</div><h1>性能调优</h1><p>从基数估算、loops、Buffers 和等待事件出发，避免“慢就加索引、内存越大越好”的经验式调参。</p><div class="version">配套课件：第 51–64 页</div></div></section>
+<div class="layout"><aside class="toc"><strong>本页案例</strong><a href="#stats">相关列误估</a><a href="#nested">Nested Loop 放大</a><a href="#index">复合索引设计</a><a href="#workmem">work_mem 乘法</a><a href="#partition">分区未裁剪</a><a href="#pool">连接池会话状态</a><a href="#student-labs">学生练习用例</a></aside><main>
+<section><h2>调优方法</h2><p class="lead">先定义“慢”的范围，再保存 SQL、参数、等待、计划和统计，最后只改一个主要变量。</p></section>
+
+<section class="case" id="stats"><div class="case-title"><span class="case-no">案例 1</span><h2>region 与 status 高度相关，优化器严重低估行数</h2></div>
+<div class="scenario"><strong>场景：</strong>大部分 cancelled 订单都来自 region 20，但单列统计分别估算两个条件，认为组合结果很少。</div>
+<pre><code>explain (analyze, buffers)
+select * from app.orders
+where region_id = 20 and status = 'cancelled';
+
+create statistics orders_region_status (dependencies, mcv)
+on region_id, status from app.orders;
+analyze app.orders;
+
+select statistics_name, kinds
+from pg_stats_ext
+where statistics_name = 'orders_region_status';</code></pre>
+<h3>讲解</h3><p>估算偏差会沿计划树传播，导致错误连接顺序、错误连接算法和内存预算。扩展统计描述同表多列关系，但不会自动解决跨表相关性。</p>
+<h3>课堂追问</h3><ul><li>提高单列 statistics target 能否表达列间依赖？</li><li>为什么 ANALYZE 后计划仍可能不变？</li><li>参数化查询的 generic plan 会带来什么额外因素？</li></ul>
+</section>
+
+<section class="case" id="nested"><div class="case-title"><span class="case-no">案例 2</span><h2>内层索引扫描只要 0.2 ms，查询却运行 40 秒</h2></div>
+<div class="scenario"><strong>场景：</strong>计划中内层 Index Scan 看起来很快，但 <code>loops=200000</code>。</div>
+<pre><code>Nested Loop  (actual time=0.060..40210.000 rows=... loops=1)
+  -> Seq Scan on customer (...) (actual rows=200000 loops=1)
+  -> Index Scan on orders_customer_idx (...)
+       (actual time=0.120..0.200 rows=3 loops=200000)</code></pre>
+<p>节点的 actual time 和 rows 通常是每次循环的平均值。内层 0.2 ms 乘 20 万次就是 40 秒量级。根因可能是外表行数低估、连接条件选择性差，或缺少能一次过滤更多条件的索引。</p>
+<h3>教学动作</h3><ol class="example-steps"><li>让学员先只看节点时间并给结论。</li><li>指出 loops，重新计算总贡献。</li><li>对比关闭 Nested Loop 后的诊断计划，但强调不能把 planner 开关当修复。</li><li>回到统计、谓词和连接顺序修复根因。</li></ol>
+</section>
+
+<section class="case" id="index"><div class="case-title"><span class="case-no">案例 3</span><h2>为“租户 + 状态 + 最近订单”设计索引</h2></div>
+<pre><code>select order_id, amount, created_at
+from app.orders
+where tenant_id = $1
+  and status in ('paid','shipped')
+order by created_at desc
+limit 100;</code></pre>
+<h3>候选设计</h3><pre><code>create index orders_tenant_recent_open_idx
+on app.orders(tenant_id, created_at desc)
+include (order_id, amount, status)
+where status in ('paid','shipped');</code></pre>
+<h3>逐项解释</h3><ul><li>tenant_id 是等值前导列，缩小单租户范围。</li><li>created_at 顺序匹配 ORDER BY 与 LIMIT。</li><li>稳定谓词适合部分索引，减少体积与写维护。</li><li>INCLUDE 可能帮助 index-only scan，但会增加索引体积和更新成本。</li></ul>
+<div class="warning"><strong>反例：</strong>如果状态集合经常变化或查询还需要 cancelled，部分索引可能不匹配。索引设计必须从真实 SQL 集合和写入成本出发。</div>
+</section>
+
+<section class="case" id="workmem"><div class="case-title"><span class="case-no">案例 4</span><h2>work_mem 从 4 MB 调到 256 MB 后发生 OOM</h2></div>
+<div class="scenario"><strong>场景：</strong>为了避免单个报表查询写临时文件，团队把全局 work_mem 提高到 256 MB。高峰期 120 个连接同时执行多个 Sort 和 Hash 节点。</div>
+<pre><code>理论风险示意：
+120 个并发查询
+× 每个查询 4 个可用 work_mem 的节点
+× 256 MB
+= 120 GB 级潜在内存预算
+
+-- 更安全的局部试验
+begin;
+set local work_mem = '256MB';
+explain (analyze, buffers) ...;
+rollback;</code></pre>
+<p>实际内存不是简单必然达到理论上限，但这个乘法能暴露全局参数风险。并行 worker 还会增加并发内存使用。</p>
+<h3>正确策略</h3><ul><li>先判断临时文件来自哪类 SQL 和哪个节点。</li><li>优化行数、排序和连接方式。</li><li>为报表角色或单事务设置更高值，而不是全局放大。</li></ul>
+</section>
+
+<section class="case" id="partition"><div class="case-title"><span class="case-no">案例 5</span><h2>按月分区后，查询仍扫描 36 个分区</h2></div>
+<div class="scenario"><strong>场景：</strong>表按 <code>created_at</code> range 分区，应用却对列做函数转换。</div>
+<pre><code>-- 难以直接利用分区边界
+where date(created_at) = date '2026-11-17'
+
+-- 更清晰的范围谓词
+where created_at >= timestamptz '2026-11-17 00:00:00+09'
+  and created_at <  timestamptz '2026-11-18 00:00:00+09'
+
+explain (analyze, buffers) select ...;</code></pre>
+<p>让学员在计划中寻找被裁剪分区或 Subplans Removed。还要检查 prepared statement、运行时裁剪、参数类型和时区是否影响边界。</p>
+<div class="teacher-note"><strong>延伸：</strong>分区不是“自动加速开关”。分区过多会增加规划和元数据开销，缺少分区键条件时仍会扫描大量分区。</div>
+</section>
+
+<section class="case" id="pool"><div class="case-title"><span class="case-no">案例 6</span><h2>切换 PgBouncer transaction 模式后，会话参数随机丢失</h2></div>
+<div class="scenario"><strong>场景：</strong>应用登录后执行一次 <code>SET search_path</code>，之后每个事务都假设设置仍然存在。transaction pooling 让后续事务落到不同服务端连接。</div>
+<pre><code># pgbouncer.ini
+pool_mode = transaction
+default_pool_size = 50
+
+-- 应用风险行为
+set search_path = tenant_1001, app;
+commit;
+-- 下一个事务可能使用另一条服务端连接</code></pre>
+<h3>处理方式</h3><ul><li>把必要上下文放进每个事务，使用 <code>SET LOCAL</code>。</li><li>用显式 Schema 限定对象。</li><li>盘点临时表、advisory lock、LISTEN、游标和 prepared statement 行为。</li><li>无法改造的工作负载使用 session pooling 或独立入口。</li></ul>
+<p>监控 <code>SHOW POOLS</code> 的 cl_waiting、sv_active 和 maxwait，判断池太小还是数据库已过载。PgBouncer 本身不是读写分离器。</p>
+</section>
+<section class="student-labs" id="student-labs"><h2>学生练习用例</h2><p class="lead">每个练习都要求保留改动前后的执行计划，并用估算、实际行数、Buffers 和 loops 解释变化。</p>
+
+<article class="student-case" id="student-performance-stats"><span class="student-badge">学生用例 01</span><h3>制造相关列误估并用扩展统计修复</h3><div class="student-meta"><span>建议 45 分钟</span><span>单会话</span><span>EXPLAIN ANALYZE</span></div>
+<div class="scenario"><strong>任务场景：</strong>region_id 与 status 高度相关。单列统计把两个条件当作近似独立，学员需要找到估算偏差最大的节点并验证扩展统计的效果。</div>
+<pre><code>create schema if not exists lab_perf;
+drop table if exists lab_perf.order_fact;
+create table lab_perf.order_fact(
+  order_id bigint generated always as identity,
+  region_id integer not null,
+  status text not null,
+  amount numeric(12,2) not null
+);
+
+insert into lab_perf.order_fact(region_id, status, amount)
+select case when g &lt;= 20000 then 20 else 10 end,
+       case
+         when g &lt;= 18000 then 'cancelled'
+         when g % 10 = 0 then 'cancelled'
+         else 'paid'
+       end,
+       (10 + (g % 500))::numeric
+from generate_series(1, 200000) g;
+
+analyze lab_perf.order_fact;
+
+explain (analyze, buffers, settings, summary)
+select * from lab_perf.order_fact
+where region_id = 20 and status = 'cancelled';
+
+create statistics order_fact_region_status (dependencies, mcv)
+on region_id, status
+from lab_perf.order_fact;
+
+analyze lab_perf.order_fact;
+
+explain (analyze, buffers, settings, summary)
+select * from lab_perf.order_fact
+where region_id = 20 and status = 'cancelled';
+
+select statistics_name, attnames, kinds
+from pg_stats_ext
+where schemaname = 'lab_perf';</code></pre>
+<div class="expected"><strong>预期观察：</strong>第二次计划的估算行数通常更接近实际行数；执行节点不一定变化。学员必须把“估算改善”和“耗时改善”分开报告。</div>
+<h4>提交物</h4><p>截取两份计划中偏差最大的同一个节点，计算 <code>actual rows / estimated rows</code>，并说明统计对象的维护成本。</p></article>
+
+<article class="student-case" id="student-performance-index"><span class="student-badge">学生用例 02</span><h3>为租户订单列表设计可回退的索引</h3><div class="student-meta"><span>建议 50 分钟</span><span>单会话</span><span>部分索引 + INCLUDE</span></div>
+<div class="scenario"><strong>查询：</strong>按租户查看最近 20 条未完成订单，同时显示金额。学员要从谓词、排序和返回列推导索引，而不是把所有列都堆进索引。</div>
+<pre><code>create schema if not exists lab_perf;
+drop table if exists lab_perf.orders;
+create table lab_perf.orders(
+  order_id bigint generated always as identity primary key,
+  tenant_id bigint not null,
+  status text not null,
+  created_at timestamptz not null,
+  amount numeric(12,2) not null,
+  note text
+);
+
+insert into lab_perf.orders(tenant_id, status, created_at, amount, note)
+select 1 + (g % 100),
+       case when g % 10 &lt; 7 then 'paid' else 'pending' end,
+       timestamptz '2026-01-01 00:00:00+00' + g * interval '1 minute',
+       (g % 10000) / 10.0,
+       repeat('x', 40)
+from generate_series(1, 300000) g;
+analyze lab_perf.orders;
+
+-- 基线
+explain (analyze, buffers)
+select order_id, created_at, amount
+from lab_perf.orders
+where tenant_id = 42 and status = 'pending'
+order by created_at desc, order_id desc
+limit 20;
+
+create index orders_pending_feed_idx
+on lab_perf.orders(tenant_id, created_at desc, order_id desc)
+include (amount)
+where status = 'pending';
+
+analyze lab_perf.orders;
+
+-- 对比计划与缓冲区访问
+explain (analyze, buffers)
+select order_id, created_at, amount
+from lab_perf.orders
+where tenant_id = 42 and status = 'pending'
+order by created_at desc, order_id desc
+limit 20;
+
+-- 第二页使用 keyset，而不是大 OFFSET
+select order_id, created_at, amount
+from lab_perf.orders
+where tenant_id = 42
+  and status = 'pending'
+  and (created_at, order_id)
+      &lt; (timestamptz '2026-06-01 00:00:00+00', 220000)
+order by created_at desc, order_id desc
+limit 20;
+
+select pg_size_pretty(pg_relation_size('lab_perf.orders_pending_feed_idx'))
+  as index_size;</code></pre>
+<div class="expected"><strong>预期观察：</strong>部分索引只覆盖 pending 数据，索引顺序同时支持租户等值过滤和倒序列表；<code>INCLUDE(amount)</code> 为覆盖查询提供机会，但 Heap Fetches 是否为 0 仍取决于可见性图。</div>
+<h4>思考题</h4><ul><li>如果 status 的取值经常变化，部分索引维护成本是什么？</li><li>为什么把 note 放进 INCLUDE 可能得不偿失？</li><li>哪些 SQL 形态无法证明谓词蕴含 <code>status='pending'</code>？</li></ul></article>
+</section>
+</main></div><footer class="footer"><div class="footer-inner"><a href="03-migration-ha.html">上一主题</a> · <a href="index.html">总览</a> · <a href="05-backup-recovery.html">下一主题</a></div></footer><script src="assets/site.js"></script></body></html>
+

@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>基础架构与安全｜PostgreSQL 进阶训练营</title><link rel="stylesheet" href="assets/style.css"></head>
+<body>
+<header class="topbar"><div class="topbar-inner"><a class="brand" href="index.html">PostgreSQL <span>进阶训练营</span></a><nav class="nav" aria-label="主题导航"><a href="index.html">总览</a><a aria-current="page" href="01-foundation.html">基础架构</a><a href="02-storage-mvcc.html">存储与 MVCC</a><a href="03-migration-ha.html">迁移与高可用</a><a href="04-performance.html">性能调优</a><a href="05-backup-recovery.html">备份恢复</a><a href="06-pgvector-rag.html">pgvector 与 RAG</a><a href="07-teaching-labs.html">课堂实验</a></nav></div></header>
+<section class="hero"><div class="hero-inner"><div class="eyebrow">Module 01</div><h1>基础架构与安全</h1><p>用多实例、权限、安全访问、控制文件和 WAL 案例，把实例、集簇、数据库、Schema 与物理文件连接起来。</p><div class="version">配套课件：第 6–25 页</div></div></section>
+<div class="layout">
+<aside class="toc"><strong>本页案例</strong><a href="#multi">多实例端口冲突</a><a href="#privilege">默认权限失效</a><a href="#searchpath">search_path 劫持</a><a href="#hba">HBA 首条匹配</a><a href="#control">控制文件损坏</a><a href="#wal-full">pg_wal 磁盘满</a><a href="#student-labs">学生练习用例</a></aside>
+<main>
+<section><h2>讲授目标</h2><p class="lead">让学员看到“配置文件、后台进程、逻辑对象与物理文件”不是四套知识，而是一条数据路径。</p><ul><li>说清 instance、cluster、database、schema 和 relation 的边界。</li><li>能够按 database、schema、object、RLS 顺序排查权限。</li><li>理解 WAL 归档失败、复制槽和检查点如何共同影响磁盘。</li></ul></section>
+
+<section class="case" id="multi"><div class="case-title"><span class="case-no">案例 1</span><h2>同一台主机部署两个实例，第二个实例启动失败</h2></div>
+<div class="scenario"><strong>场景：</strong>培训环境需要 PostgreSQL 16 和 18 并存。管理员复制了旧实例的配置后，只修改了数据目录。第二个实例启动日志显示无法绑定端口。</div>
+<h3>讲解路径</h3><ol class="example-steps"><li>先区分软件目录与数据目录。二进制可以共存，集簇必须各自初始化。</li><li>解释端口、socket 目录、日志和服务名都是实例级资源。</li><li>展示如何在连接后反查自己到底进入了哪个实例。</li></ol>
+<pre><code># 实例 1
+PGDATA=/data/pg16/main
+PGPORT=5432
+
+# 实例 2
+PGDATA=/data/pg18/main
+PGPORT=55432
+
+pg_ctl -D /data/pg18/main -l /var/log/postgresql/pg18.log start
+pg_isready -h 127.0.0.1 -p 55432
+
+psql -X -p 55432 -d postgres -c "
+select version(), current_setting('data_directory'),
+       inet_server_port(), pg_postmaster_start_time();"</code></pre>
+<h3>预期观察</h3><p>端口冲突解决后，还可能遇到 Unix socket 目录权限或日志路径权限。连接验证应同时输出版本、数据目录与端口，不能只看提示符。</p>
+<h3>课堂追问</h3><ul class="question-list"><li>如果两个实例使用同一端口但监听不同 IP，是否一定冲突？</li><li>为什么不能把 PostgreSQL 18 二进制直接指向 PostgreSQL 16 的数据目录？</li><li>systemd 服务名与数据库实例有什么映射关系？</li></ul>
+</section>
+
+<section class="case" id="privilege"><div class="case-title"><span class="case-no">案例 2</span><h2>新表上线后只读账号突然没有权限</h2></div>
+<div class="scenario"><strong>场景：</strong>运维已经执行过“给 Schema 中所有表授权”。一个月后新建表，报表账号查询失败，但旧表正常。</div>
+<h3>根因</h3><p><code>GRANT ... ON ALL TABLES</code> 只覆盖当时存在的对象。默认权限绑定未来对象的创建者；如果迁移工具用另一个账号创建表，管理员为自己设置的默认权限不会生效。</p>
+<pre><code>-- 先确认对象所有者
+select n.nspname, c.relname, pg_get_userbyid(c.relowner) owner
+from pg_class c join pg_namespace n on n.oid = c.relnamespace
+where n.nspname = 'app' and c.relkind = 'r';
+
+-- 由真正的对象创建者配置未来授权
+alter default privileges for role app_owner in schema app
+  grant select on tables to app_ro;
+
+-- 修复已有对象
+grant usage on schema app to app_ro;
+grant select on all tables in schema app to app_ro;
+grant select on all sequences in schema app to app_ro;</code></pre>
+<div class="teacher-note"><strong>讲师提示：</strong>用两个创建者账号各建一张表，现场演示默认权限只影响指定创建者。顺便解释表权限不自动包含序列权限。</div>
+<h3>课堂追问</h3><ul><li>为什么把应用账号直接设为对象 owner 会增加风险？</li><li>数据库 CONNECT 权限、Schema USAGE 和表 SELECT 少一个分别是什么报错？</li></ul>
+</section>
+
+<section class="case" id="searchpath"><div class="case-title"><span class="case-no">案例 3</span><h2>SECURITY DEFINER 函数被同名对象劫持</h2></div>
+<div class="scenario"><strong>场景：</strong>一个高权限函数内部调用了未限定 Schema 的辅助函数。普通用户能在排在前面的可写 Schema 中创建同名对象。</div>
+<pre><code>-- 风险检查
+show search_path;
+select nspname, nspacl from pg_namespace where nspname = 'public';
+
+-- 基础加固
+revoke create on schema public from public;
+alter role app_api in database appdb
+  set search_path = app, pg_catalog;
+
+-- SECURITY DEFINER 函数显式固定安全路径
+create or replace function admin.safe_action(...)
+returns void
+language plpgsql
+security definer
+set search_path = admin, pg_catalog
+as $$ ... $$;</code></pre>
+<h3>讲解重点</h3><p>Schema 不只解决表名冲突。对象解析会在 <code>search_path</code> 中寻找第一个匹配对象，因此可写 Schema 出现在前部时，攻击者可能影响函数、操作符或类型解析。</p>
+<div class="warning"><strong>版本差异：</strong>新集簇的 public 默认权限与历史升级集簇可能不同。授课时不要说“新版一定安全”，而要让学员实际查询权限。</div>
+</section>
+
+<section class="case" id="hba"><div class="case-title"><span class="case-no">案例 4</span><h2>密码正确，远程连接仍然失败</h2></div>
+<div class="scenario"><strong>场景：</strong>应用从新网段迁移后连接失败。管理员确认密码正确，于是在文件底部添加了一条允许规则，但问题没有解决。</div>
+<pre><code># 文件前部已有更宽泛的拒绝规则
+host    all     all      10.0.0.0/8       reject
+
+# 新加规则永远匹配不到
+hostssl appdb   app_api  10.24.8.0/24     scram-sha-256
+
+-- 语法与顺序检查
+select line_number, type, database, user_name,
+       address, auth_method, error
+from pg_hba_file_rules
+order by line_number;
+
+select pg_reload_conf();</code></pre>
+<h3>排查顺序</h3><div class="flow"><div>listen_addresses 与端口</div><div class="connector"></div><div>网络和防火墙</div><div class="connector"></div><div>HBA 首条匹配</div><div class="connector"></div><div>TLS 与密码</div></div>
+<p>强调 HBA 不会在第一条规则认证失败后继续匹配。客户端报错信息与服务端日志应结合查看。</p>
+</section>
+
+<section class="case" id="control"><div class="case-title"><span class="case-no">案例 5</span><h2>pg_control 损坏，能否从另一台机器复制一个过来</h2></div>
+<div class="scenario"><strong>场景：</strong>存储故障后实例无法启动，日志指向控制文件。有人建议从同版本测试库复制 <code>global/pg_control</code>。</div>
+<h3>讲解结论</h3><p>控制文件包含系统标识、检查点、时间线、块大小和集簇状态，必须与当前数据目录和 WAL 历史一致。另一个集簇的控制文件即使版本相同也不匹配。</p>
+<pre><code>pg_controldata /data/pg18/main
+
+# 只有在完整备份恢复不可行、明确接受数据不一致风险时，
+# 才由有经验的人员评估 pg_resetwal。
+pg_resetwal --dry-run /data/pg18/main</code></pre>
+<div class="danger"><strong>危险捷径：</strong><code>pg_resetwal</code> 不是常规修复工具。若被迫使用，通常应尽快逻辑导出可读数据并重建集簇。</div>
+<p class="answer"><strong>大纲纠偏：</strong>社区 PostgreSQL 没有 Oracle 式控制文件多路复用。正确防护依赖可靠存储、集簇备份和恢复演练。</p>
+</section>
+
+<section class="case" id="wal-full"><div class="case-title"><span class="case-no">案例 6</span><h2>pg_wal 占满磁盘，业务无法提交</h2></div>
+<div class="scenario"><strong>场景：</strong>磁盘告警后发现 <code>pg_wal</code> 持续增长。归档目录权限在三天前被修改，同时一个废弃复制槽处于 inactive。</div>
+<pre><code>select archived_count, failed_count, last_failed_wal,
+       last_failed_time, last_archived_time
+from pg_stat_archiver;
+
+select slot_name, slot_type, active, restart_lsn,
+       pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) retained,
+       wal_status, safe_wal_size
+from pg_replication_slots;
+
+select pg_current_wal_lsn(), pg_current_wal_insert_lsn();</code></pre>
+<h3>处置顺序</h3><ol class="example-steps"><li>确认磁盘剩余空间和增长速度，必要时先扩容或限制高 WAL 工作负载。</li><li>修复归档链并验证新 WAL 能归档，不覆盖已有不同内容。</li><li>确认废弃槽的业务归属与恢复需求，再决定消费、迁移或删除。</li><li>恢复后补充归档失败次数、槽保留字节和磁盘预测告警。</li></ol>
+<div class="danger"><strong>绝对不要：</strong>从 <code>pg_wal</code> 手工删除“旧文件”。这可能让实例或备库失去恢复所需的 WAL。</div>
+<h3>课堂追问</h3><ul><li><code>max_wal_size</code> 为什么不是 pg_wal 的硬上限？</li><li>归档失败与槽保留同时发生时，如何判断各自贡献？</li><li>删除槽为什么可能让对应备库必须重建？</li></ul>
+</section>
+<section class="student-labs" id="student-labs"><h2>学生练习用例</h2><p class="lead">从“能执行 SQL”推进到“能用系统目录证明权限与安全边界”。以下练习建议在独立训练库执行。</p>
+
+<article class="student-case" id="student-foundation-privilege"><span class="student-badge">学生用例 01</span><h3>新表为什么没有继承只读权限</h3><div class="student-meta"><span>建议 30 分钟</span><span>单会话</span><span>角色与默认权限</span></div>
+<div class="scenario"><strong>任务场景：</strong>报表账号能查旧表，却不能查部署账号刚创建的新表。学员需要制造问题、用系统目录定位对象创建者，再修复现有和未来权限。</div>
+<h4>任务</h4><ol><li>创建 owner、部署账号和只读账号。</li><li>故意把默认权限配置给错误的创建者。</li><li>创建新表并使用权限函数证明失败。</li><li>为正确创建者配置默认权限，再创建第二张表验证。</li></ol>
+<pre><code>create role lab_owner nologin;
+create role lab_deployer nologin;
+create role lab_reader nologin;
+create schema lab_auth authorization lab_owner;
+
+grant usage on schema lab_auth to lab_deployer, lab_reader;
+grant create on schema lab_auth to lab_deployer;
+
+-- 故意配置错：未来权限属于 lab_owner 创建的对象
+alter default privileges for role lab_owner in schema lab_auth
+  grant select on tables to lab_reader;
+
+set role lab_deployer;
+create table lab_auth.orders_v1(
+  id bigint generated always as identity primary key,
+  amount numeric(12,2) not null
+);
+reset role;
+
+-- 应为 false，并显示真正的对象所有者
+select has_table_privilege('lab_reader', 'lab_auth.orders_v1', 'select');
+select c.oid::regclass object_name,
+       pg_get_userbyid(c.relowner) object_owner,
+       c.relacl
+from pg_class c
+where c.oid = 'lab_auth.orders_v1'::regclass;
+
+-- 修复未来对象，同时补齐已有对象
+alter default privileges for role lab_deployer in schema lab_auth
+  grant select on tables to lab_reader;
+grant select on table lab_auth.orders_v1 to lab_reader;
+
+set role lab_deployer;
+create table lab_auth.orders_v2(id bigint primary key);
+reset role;
+
+select has_table_privilege('lab_reader', 'lab_auth.orders_v1', 'select') v1_ok,
+       has_table_privilege('lab_reader', 'lab_auth.orders_v2', 'select') v2_ok;</code></pre>
+<div class="expected"><strong>预期观察：</strong>第一次检查返回 false；默认权限改给 <code>lab_deployer</code> 后，新建的 <code>orders_v2</code> 自动具备 SELECT，而已有表仍需要显式 GRANT。</div>
+<h4>提交物</h4><p>提交一张“对象创建者 → 默认权限 → 最终访问者”的关系图，并说明为什么只执行 <code>GRANT ON ALL TABLES</code> 不能解决未来对象。</p></article>
+
+<article class="student-case" id="student-foundation-rls"><span class="student-badge">学生用例 02</span><h3>用 RLS 验证租户数据隔离</h3><div class="student-meta"><span>建议 35 分钟</span><span>双角色</span><span>RLS 与会话上下文</span></div>
+<div class="scenario"><strong>任务场景：</strong>应用查询遗漏 tenant_id 条件。学员要让数据库仍只返回当前租户数据，并验证缺失上下文时查询失败。</div>
+<h4>SQL</h4><pre><code>create role lab_app nologin;
+create schema lab_sec;
+create table lab_sec.invoice(
+  invoice_id bigint primary key,
+  tenant_id bigint not null,
+  amount numeric(12,2) not null
+);
+
+insert into lab_sec.invoice values
+  (1001, 10, 88.00),
+  (1002, 10, 120.00),
+  (2001, 20, 66.00);
+
+grant usage on schema lab_sec to lab_app;
+grant select, insert, update on lab_sec.invoice to lab_app;
+
+alter table lab_sec.invoice enable row level security;
+alter table lab_sec.invoice force row level security;
+
+create policy invoice_tenant_policy on lab_sec.invoice
+  using (tenant_id = current_setting('app.tenant_id', true)::bigint)
+  with check (tenant_id = current_setting('app.tenant_id', true)::bigint);
+
+set role lab_app;
+begin;
+set local app.tenant_id = '10';
+select * from lab_sec.invoice order by invoice_id;
+
+-- 应被 WITH CHECK 拒绝：当前上下文是租户 10
+insert into lab_sec.invoice values (2002, 20, 99.00);
+rollback;
+reset role;
+
+-- 检查策略定义和表状态
+select schemaname, tablename, policyname, roles, qual, with_check
+from pg_policies
+where schemaname = 'lab_sec';
+
+select relrowsecurity, relforcerowsecurity
+from pg_class
+where oid = 'lab_sec.invoice'::regclass;</code></pre>
+<div class="expected"><strong>预期观察：</strong>租户 10 只能看到两行；尝试写入租户 20 的数据被策略拒绝。超级用户和表 owner 的行为可能不同，因此练习必须使用普通应用角色验证。</div>
+<h4>思考题</h4><ul><li>连接池为什么应使用 <code>SET LOCAL</code> 而不是长期 <code>SET</code>？</li><li>如果 <code>app.tenant_id</code> 没设置，策略应该返回空集还是报错？</li><li>哪些后台任务确实需要绕过 RLS，如何单独授权？</li></ul></article>
+</section>
+</main></div>
+<footer class="footer"><div class="footer-inner"><a href="index.html">返回总览</a> · 下一主题：<a href="02-storage-mvcc.html">存储、MVCC 与 Vacuum</a></div></footer><script src="assets/site.js"></script>
+</body></html>
+
